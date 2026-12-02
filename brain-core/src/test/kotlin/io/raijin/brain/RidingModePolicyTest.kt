@@ -29,6 +29,10 @@ class RidingModePolicyTest {
         assertNotNull(RidingModePolicy.matchesSelectedContact(selected, "Maa", null))
         assertNotNull(RidingModePolicy.matchesSelectedContact(selected, null, "9876543210"))
         assertNull(RidingModePolicy.matchesSelectedContact(selected, "Spam Caller", "1122334455"))
+        // Exact name only: partial or group-style titles must not match.
+        assertNull(RidingModePolicy.matchesSelectedContact(selected, "Rahul Sharma", null))
+        assertNull(RidingModePolicy.matchesSelectedContact(selected, "Family group Maa", null))
+        assertNull(RidingModePolicy.matchesSelectedContact(selected, "Ra", null))
 
         val now = 1_000_000L
         assertTrue(RidingModePolicy.canReplyNow(null, now, cooldownMinutes = 5))

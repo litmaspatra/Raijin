@@ -156,6 +156,10 @@ class NotificationListenerService : NotificationListenerService() {
 
     private fun tryRidingModeWhatsAppReply(sbn: StatusBarNotification, senderTitle: String) {
         if (sbn.notification.flags and android.app.Notification.FLAG_GROUP_SUMMARY != 0) return
+        // Never auto-reply in group chats: group notifications carry a conversation title or the group flag.
+        val extras = sbn.notification.extras
+        if (extras?.getBoolean("android.isGroupConversation", false) == true) return
+        if (!extras?.getCharSequence("android.conversationTitle").isNullOrBlank()) return
         val riding = runCatching { com.raijin.app.riding.RidingModeStore.load(applicationContext) }.getOrNull() ?: return
         if (!riding.enabled) return
         val matched = io.raijin.brain.RidingModePolicy.matchesSelectedContact(

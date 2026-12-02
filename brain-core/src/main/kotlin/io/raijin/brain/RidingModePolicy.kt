@@ -63,7 +63,7 @@ object RidingModePolicy {
             if (last10.length >= 7 && cLast10.length >= 7 && last10 == cLast10) return c
             val cName = c.name.trim().lowercase()
             if (cName.isNotEmpty() && normName.isNotEmpty()) {
-                if (normName == cName || normName.contains(cName) || cName.contains(normName)) return c
+                if (normName == cName) return c
             }
         }
         return null
