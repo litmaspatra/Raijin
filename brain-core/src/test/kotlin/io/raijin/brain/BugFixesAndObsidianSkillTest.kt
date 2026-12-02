@@ -19,6 +19,9 @@ import kotlin.test.assertTrue
 class BugFixesAndObsidianSkillTest {
 
     private class MultiContactMemory : RaijinMemoryPort {
+        override suspend fun search(query: io.raijin.contract.MemoryQuery): List<io.raijin.contract.MemoryHit> = emptyList()
+        override suspend fun remember(write: io.raijin.contract.MemoryWrite): String = "stub-id"
+        override suspend fun forget(memoryId: String): Boolean = true
         override suspend fun resolveEntity(query: String, limit: Int): List<EntityCandidate> {
             if (query.equals("Rahul", ignoreCase = true)) {
                 return listOf(

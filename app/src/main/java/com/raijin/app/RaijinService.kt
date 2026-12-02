@@ -277,7 +277,7 @@ class RaijinService : Service() {
             private suspend fun requestEgressConsent(promptPreview: String): Boolean {
                 val snippet = promptPreview.replace(Regex("""\s+"""), " ").take(80)
                 val answer = try {
-                    askOwnerForSkill("Send to Cloud AI? "$snippet" Say yes to allow.", "", "Send")
+                    askOwnerForSkill("Send to Cloud AI? \"$snippet\" Say yes to allow.", "", "Send")
                 } catch (_: Exception) {
                     ""
                 }
@@ -994,7 +994,7 @@ class RaijinService : Service() {
                 recordInteraction("web_search")
                 val query = extractSearchQuery(effective)
                 val consent = try {
-                    askOwnerForSkill("Search the web for "$query"? This sends your query off the phone. Say yes to allow.", traceId, "Search")
+                    askOwnerForSkill("Search the web for \"$query\"? This sends your query off the phone. Say yes to allow.", traceId, "Search")
                 } catch (_: Exception) { "" }
                 if (consent.trim().lowercase() !in AFFIRMATIVE_ANSWERS) {
                     _islandState.value = IslandState.Done("Cancelled. Nothing sent.")
