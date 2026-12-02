@@ -132,6 +132,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         startRaijinServiceIfReady()
+        RaijinService.refreshCapabilities()
     }
 
     private fun requestNeededPermissions() {
@@ -197,8 +198,8 @@ class MainActivity : ComponentActivity() {
 
 enum class DeckTab(val label: String) {
     COMMANDS("Directives"),
-    SETTINGS("Cloud Brain & HUD"),
-    MEMORY("Memory & Skills"),
+    SETTINGS("Settings"),
+    MEMORY("Memory"),
     PERMISSIONS("Permissions"),
 }
 
@@ -269,14 +270,90 @@ private fun MasterSettingsAndCommandDeck(
     fun refreshDatabaseData() {
         coroutineScope.launch(Dispatchers.IO) {
             val db = RaijinDatabase.getInstance(context)
-            recentMemories = try { db.memoryDao().getAll() } catch (_: Exception) { emptyList() }
-            installedSkills = try { db.skillDao().getAll() } catch (_: Exception) { emptyList() }
-            knownAppAliases = try { db.appAliasDao().getAll() } catch (_: Exception) { emptyList() }
-            knownCorrections = try { db.correctionEntryDao().all() } catch (_: Exception) { emptyList() }
-            knownPatterns = try { db.memoryPatternDao().all() } catch (_: Exception) { emptyList() }
-            pendingReminders = try {
+            val mems = try { db.memoryDao().getAll() } catch (_: Exception) { emptyList() }
+            val skills = try { db.skillDao().getAll() } catch (_: Exception) { emptyList() }
+            val aliases = try { db.appAliasDao().getAll() } catch (_: Exception) { emptyList() }
+            val corrs = try { db.correctionEntryDao().all() } catch (_: Exception) { emptyList() }
+            val pats = try { db.memoryPatternDao().all() } catch (_: Exception) { emptyList() }
+            val rems = try {
                 com.raijin.app.reminder.ReminderListing.pending(db.reminderDao().findAllUnfired())
             } catch (_: Exception) { emptyList() }
+            withContext(Dispatchers.Main) {
+                recentMemories = mems
+                installedSkills = skills
+                knownAppAliases = aliases
+                knownCorrections = corrs
+                knownPatterns = pats
+                pendingReminders = rems
+            }
+        }
+    }
+
+    var importStatus by remember { mutableStateOf<String?>(null) }
+    val importMemoryLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        coroutineScope.launch(Dispatchers.IO) {
+            try {
+                val raw = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                    ?: error("Could not read selected file")
+                val root = org.json.JSONObject(raw)
+                val db = RaijinDatabase.getInstance(context)
+                var importedFacts = 0
+                var importedAliases = 0
+                var importedSkills = 0
+                root.optJSONArray("facts")?.let { arr ->
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val text = o.optString("text").trim()
+                        if (text.isBlank()) continue
+                        db.memoryDao().insert(
+                            MemoryFactEntity(
+                                kind = o.optString("kind", "FACT"),
+                                text = text,
+                                entityAlias = o.optString("entity_alias").takeIf { it.isNotBlank() },
+                                tier = o.optString("tier", "WARM"),
+                                createdAt = o.optLong("created_at", System.currentTimeMillis()),
+                            ),
+                        )
+                        importedFacts++
+                    }
+                }
+                root.optJSONArray("app_aliases")?.let { arr ->
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val spoken = o.optString("spoken_alias").trim()
+                        val intended = o.optString("intended_app").trim()
+                        if (spoken.isBlank() || intended.isBlank()) continue
+                        db.appAliasDao().upsert(
+                            com.raijin.app.apps.AppAliasEntity(spoken, intended, System.currentTimeMillis()),
+                        )
+                        importedAliases++
+                    }
+                }
+                root.optJSONArray("learned_reflexes")?.let { arr ->
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val name = o.optString("name").trim()
+                        val pattern = o.optString("pattern").trim()
+                        val action = o.optString("action").trim()
+                        if (name.isBlank() || pattern.isBlank() || action.isBlank()) continue
+                        db.skillDao().insert(
+                            SkillEntity(name = name, pattern = pattern, actionType = action),
+                        )
+                        importedSkills++
+                    }
+                }
+                refreshDatabaseData()
+                withContext(Dispatchers.Main) {
+                    importStatus = "✓ Restored $importedFacts facts, $importedAliases aliases, $importedSkills skills."
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    importStatus = "✗ Import failed: ${e.message}"
+                }
+            }
         }
     }
 
@@ -354,12 +431,16 @@ private fun MasterSettingsAndCommandDeck(
                     putExtra(android.content.Intent.EXTRA_STREAM, uri)
                     addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
-                context.startActivity(
-                    android.content.Intent.createChooser(share, "Export Raijin memory")
-                        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-                )
+                withContext(Dispatchers.Main) {
+                    context.startActivity(
+                        android.content.Intent.createChooser(share, "Export Raijin memory")
+                            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                    )
+                }
             } catch (e: Exception) {
-                android.widget.Toast.makeText(context, "Export failed: ${e.message}", android.widget.Toast.LENGTH_LONG).show()
+                withContext(Dispatchers.Main) {
+                    android.widget.Toast.makeText(context, "Export failed: ${e.message}", android.widget.Toast.LENGTH_LONG).show()
+                }
             }
         }
     }
@@ -368,24 +449,75 @@ private fun MasterSettingsAndCommandDeck(
         refreshDatabaseData()
     }
 
+    fun checkNotificationListener(): Boolean =
+        androidx.core.app.NotificationManagerCompat.getEnabledListenerPackages(context).contains(context.packageName)
+
+    fun checkAccessibilityEnabled(): Boolean {
+        val enabled = Settings.Secure.getString(
+            context.contentResolver,
+            Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+        ).orEmpty()
+        return enabled.contains(context.packageName, ignoreCase = true)
+    }
+
+    fun checkExactAlarms(): Boolean =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            (context.getSystemService(Context.ALARM_SERVICE) as? android.app.AlarmManager)?.canScheduleExactAlarms() == true
+        } else {
+            true
+        }
+
     var overlayGranted by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
     var showOverlayDialog by remember { mutableStateOf(!Settings.canDrawOverlays(context)) }
+    var hasAudio by remember { mutableStateOf(ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) }
+    var hasContacts by remember { mutableStateOf(ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED) }
+    var hasCall by remember { mutableStateOf(ContextCompat.checkSelfPermission(context, Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED) }
+    var hasSms by remember { mutableStateOf(ContextCompat.checkSelfPermission(context, Manifest.permission.SEND_SMS) == PackageManager.PERMISSION_GRANTED) }
+    var hasPostNotif by remember {
+        mutableStateOf(
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+    var hasMediaAudio by remember {
+        mutableStateOf(
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_AUDIO) == PackageManager.PERMISSION_GRANTED
+            } else {
+                ContextCompat.checkSelfPermission(context, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+            }
+        )
+    }
+    var hasNotifListener by remember { mutableStateOf(checkNotificationListener()) }
+    var hasAccessibility by remember { mutableStateOf(checkAccessibilityEnabled()) }
+    var hasExactAlarms by remember { mutableStateOf(checkExactAlarms()) }
+    var hasCallLog by remember { mutableStateOf(com.raijin.app.contact.CallHistorySignals.hasPermission(context)) }
 
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 overlayGranted = Settings.canDrawOverlays(context)
+                hasAudio = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                hasContacts = ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED
+                hasCall = ContextCompat.checkSelfPermission(context, Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED
+                hasSms = ContextCompat.checkSelfPermission(context, Manifest.permission.SEND_SMS) == PackageManager.PERMISSION_GRANTED
+                hasPostNotif = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                    ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+                hasMediaAudio = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_AUDIO) == PackageManager.PERMISSION_GRANTED
+                } else {
+                    ContextCompat.checkSelfPermission(context, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+                }
+                hasNotifListener = checkNotificationListener()
+                hasAccessibility = checkAccessibilityEnabled()
+                hasExactAlarms = checkExactAlarms()
+                hasCallLog = com.raijin.app.contact.CallHistorySignals.hasPermission(context)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
-
-    val hasAudio = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-    val hasContacts = ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED
-    val hasCall = ContextCompat.checkSelfPermission(context, Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED
-    val hasSms = ContextCompat.checkSelfPermission(context, Manifest.permission.SEND_SMS) == PackageManager.PERMISSION_GRANTED
 
     // First Launch Overlay Permission Dialog
     if (showOverlayDialog && !overlayGranted) {
@@ -568,11 +700,11 @@ private fun MasterSettingsAndCommandDeck(
                         state = state,
                         onTap = { RaijinService.startVoiceListening() },
                         onAction = { traceId, actionId, payload ->
-                            RaijinService.brainInstance?.let { brain ->
-                                coroutineScope.launch {
-                                    brain.resolveActionConfirmation(traceId, payload.equals("true", ignoreCase = true) || payload.equals("confirm", ignoreCase = true))
-                                }
-                            } ?: vm.onUserResponse(traceId, actionId, payload)
+                            if (RaijinService.instance != null) {
+                                RaijinService.dispatchIslandAction(traceId, actionId, payload)
+                            } else {
+                                vm.onUserResponse(traceId, actionId, payload)
+                            }
                         },
                     )
                 } else {
@@ -591,7 +723,54 @@ private fun MasterSettingsAndCommandDeck(
                     letterSpacing = 1.sp,
                 )
 
-                Spacer(Modifier.height(16.dp))
+                Spacer(Modifier.height(10.dp))
+
+                // Live System Status Strip
+                val grantedCount = listOf(
+                    overlayGranted, hasAudio, hasContacts, hasCall, hasSms,
+                    hasNotifListener, hasAccessibility, hasExactAlarms, hasPostNotif,
+                ).count { it }
+                val serviceAlive = RaijinService.instance != null
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = RaijinSurface,
+                    border = BorderStroke(1.dp, RaijinBorderDim),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = if (serviceAlive) "● HUD LIVE" else "○ HUD IDLE",
+                            color = if (serviceAlive) RaijinGreen else RaijinGold,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            text = "PERMS $grantedCount/9",
+                            color = if (grantedCount >= 7) RaijinGreen else RaijinGold,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.clickable { selectedTab = DeckTab.PERMISSIONS },
+                        )
+                        Text(
+                            text = if (apiKey.isNotBlank() || baseUrl.contains("11434")) "CLOUD READY" else "LOCAL ONLY",
+                            color = if (apiKey.isNotBlank() || baseUrl.contains("11434")) RaijinBlueLight else RaijinTextDim,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.clickable { selectedTab = DeckTab.SETTINGS },
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(12.dp))
 
                 // Tab Selector Bar
                 Row(
@@ -1213,6 +1392,26 @@ private fun MasterSettingsAndCommandDeck(
                                     onExport = { exportMemory() },
                                     onForgetEverything = { showForgetEverything = true },
                                 )
+                                OutlinedButton(
+                                    onClick = { importMemoryLauncher.launch(arrayOf("application/json", "*/*")) },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(8.dp),
+                                ) {
+                                    Text(
+                                        "Restore from Exported JSON Backup",
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 11.sp,
+                                        color = RaijinBlueLight,
+                                    )
+                                }
+                                importStatus?.let { msg ->
+                                    Text(
+                                        text = msg,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 10.sp,
+                                        color = if (msg.startsWith("✓")) RaijinGreen else RaijinRed,
+                                    )
+                                }
                             }
                         }
 
@@ -1221,10 +1420,10 @@ private fun MasterSettingsAndCommandDeck(
                             com.raijin.app.ui.memory.FactEditDialog(
                                 fact = fact,
                                 onSave = { text, tier ->
+                                    editingFact = null
                                     coroutineScope.launch(Dispatchers.IO) {
                                         RaijinDatabase.getInstance(context).memoryDao()
                                             .update(fact.copy(text = text, tier = tier))
-                                        editingFact = null
                                         refreshDatabaseData()
                                     }
                                 },
@@ -1245,7 +1444,7 @@ private fun MasterSettingsAndCommandDeck(
                                         db.interactionLogDao().deleteAll()
                                         db.skillRunLogDao().deleteAll()
                                         com.raijin.app.diagnostics.ActionLogStore(context).clear()
-                                        showForgetEverything = false
+                                        withContext(Dispatchers.Main) { showForgetEverything = false }
                                         refreshDatabaseData()
                                     }
                                 },
@@ -1414,10 +1613,10 @@ private fun MasterSettingsAndCommandDeck(
                             com.raijin.app.ui.skills.LearnedSkillEditDialog(
                                 skill = skill,
                                 onSave = { name, pattern ->
+                                    editingLearnedSkill = null
                                     coroutineScope.launch(Dispatchers.IO) {
-                                                        RaijinDatabase.getInstance(context).skillDao()
-                                                            .update(skill.copy(name = name, pattern = pattern))
-                                        editingLearnedSkill = null
+                                        RaijinDatabase.getInstance(context).skillDao()
+                                            .update(skill.copy(name = name, pattern = pattern))
                                         refreshDatabaseData()
                                     }
                                 },
@@ -1441,22 +1640,65 @@ private fun MasterSettingsAndCommandDeck(
 
                 DeckTab.PERMISSIONS -> {
                     item {
+                        val extraPermLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+                            ActivityResultContracts.RequestMultiplePermissions(),
+                        ) {
+                            hasMediaAudio = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                ContextCompat.checkSelfPermission(context, Manifest.permission.READ_MEDIA_AUDIO) == PackageManager.PERMISSION_GRANTED
+                            } else {
+                                ContextCompat.checkSelfPermission(context, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+                            }
+                            hasCallLog = com.raijin.app.contact.CallHistorySignals.hasPermission(context)
+                            RaijinService.refreshCapabilities()
+                        }
                         Surface(
                             shape = RoundedCornerShape(12.dp),
                             color = RaijinSurface,
+                            border = BorderStroke(1.dp, RaijinBorderDim),
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Text("SYSTEM PERMISSIONS PERIMETER", fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = RaijinTextDim, fontWeight = FontWeight.SemiBold)
+                            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text("SYSTEM PERMISSIONS PERIMETER", fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = RaijinBlueLight, fontWeight = FontWeight.Bold)
+                                Text("Tap any missing permission to grant it. Status refreshes automatically when you return.", fontSize = 10.sp, color = RaijinTextDim)
+                                Spacer(Modifier.height(4.dp))
                                 PermissionRow("Overlay Floating HUD", overlayGranted) { onRequestOverlay() }
                                 PermissionRow("Audio & Mic", hasAudio) { onRequestPermissions() }
                                 PermissionRow("Contacts Directory", hasContacts) { onRequestPermissions() }
                                 PermissionRow("Phone Calling", hasCall) { onRequestPermissions() }
                                 PermissionRow("SMS Messaging", hasSms) { onRequestPermissions() }
-                                PermissionRow("Notification Listener", true) {
+                                PermissionRow("Post Notifications", hasPostNotif) { onRequestPermissions() }
+                                PermissionRow("Notification Listener", hasNotifListener) {
                                     context.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).apply {
                                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                                     })
+                                }
+                                PermissionRow("Accessibility Service", hasAccessibility) {
+                                    context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+                                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                    })
+                                }
+                                PermissionRow("Exact Alarms (Reminders)", hasExactAlarms) {
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                        runCatching {
+                                            context.startActivity(
+                                                Intent(
+                                                    Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
+                                                    Uri.parse("package:${context.packageName}"),
+                                                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                                            )
+                                        }
+                                    }
+                                }
+                                PermissionRow("Local Music Audio Access", hasMediaAudio) {
+                                    val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                        Manifest.permission.READ_MEDIA_AUDIO
+                                    } else {
+                                        Manifest.permission.READ_EXTERNAL_STORAGE
+                                    }
+                                    extraPermLauncher.launch(arrayOf(perm))
+                                }
+                                PermissionRow("Call Log (Contact Ranking)", hasCallLog) {
+                                    extraPermLauncher.launch(arrayOf(Manifest.permission.READ_CALL_LOG))
                                 }
                             }
                         }

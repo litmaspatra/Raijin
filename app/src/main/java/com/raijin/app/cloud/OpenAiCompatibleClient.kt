@@ -5,11 +5,17 @@ import android.content.SharedPreferences
 import android.util.Log
 import io.raijin.contract.CloudReasoningPort
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
@@ -54,15 +60,43 @@ class OpenAiCompatibleClient(
         .writeTimeout(30, TimeUnit.SECONDS)
         .build()
 
+    private fun isLocalEndpoint(url: String): Boolean {
+        val lower = url.lowercase()
+        if (lower.contains(":11434") || lower.contains(":1234")) return true
+        val host = runCatching { java.net.URI(url.trim()).host?.lowercase() }.getOrNull().orEmpty()
+        return host == "localhost" ||
+            host == "127.0.0.1" ||
+            host == "::1" ||
+            host.endsWith(".local") ||
+            host.startsWith("192.168.") ||
+            host.startsWith("10.") ||
+            host.startsWith("100.") ||
+            Regex("^172\\.(1[6-9]|2[0-9]|3[01])\\.").containsMatchIn(host)
+    }
+
+    private suspend fun executeCancellable(request: Request): Response =
+        suspendCancellableCoroutine { cont ->
+            val call = httpClient.newCall(request)
+            cont.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) cont.resumeWithException(e)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    if (cont.isActive) {
+                        cont.resume(response)
+                    } else {
+                        response.close()
+                    }
+                }
+            })
+        }
+
     override val isConfigured: Boolean
         get() {
             val config = configProvider()
-            // Local endpoints (localhost/192.168/10.0/127.0.0.1) often require no API key
-            val isLocal = config.baseUrl.contains("localhost") ||
-                    config.baseUrl.contains("127.0.0.1") ||
-                    config.baseUrl.contains("192.168.") ||
-                    config.baseUrl.contains(":11434")
-            return config.baseUrl.isNotBlank() && (config.apiKey.isNotBlank() || isLocal)
+            return config.baseUrl.isNotBlank() && (config.apiKey.isNotBlank() || isLocalEndpoint(config.baseUrl))
         }
 
     /**
@@ -116,7 +150,7 @@ class OpenAiCompatibleClient(
         Log.i(TAG, "Calling OpenAI-compatible endpoint: $endpointUrl [model: ${config.model}]")
 
         val response = try {
-            httpClient.newCall(requestBuilder.build()).execute()
+            executeCancellable(requestBuilder.build())
         } catch (e: IOException) {
             Log.e(TAG, "Network transport failure connecting to $endpointUrl: ${e.message}")
             throw IOException("Failed to connect to ${config.baseUrl}: ${e.message}", e)
@@ -125,7 +159,7 @@ class OpenAiCompatibleClient(
         response.use { resp ->
             val responseBody = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
-                Log.e(TAG, "HTTP ${resp.code} from $endpointUrl: $responseBody")
+                Log.e(TAG, "HTTP ${resp.code} from $endpointUrl: ${responseBody.take(200)}")
                 val errorMessage = when (resp.code) {
                     401 -> "Authentication failed: Invalid API key for provider."
                     403 -> "Access forbidden: Check model permissions or endpoint."
@@ -178,7 +212,7 @@ class OpenAiCompatibleClient(
             builder.addHeader("X-Title", "Raijin Personal Assistant")
         }
         val response = try {
-            httpClient.newCall(builder.build()).execute()
+            executeCancellable(builder.build())
         } catch (e: IOException) {
             throw IOException("Failed to connect to ${config.baseUrl}: ${e.message}", e)
         }
@@ -258,13 +292,13 @@ class OpenAiCompatibleClient(
 
     suspend fun testConnection(): Pair<Boolean, String> = withContext(Dispatchers.IO) {
         val config = configProvider()
-        val (modelsOk, models) = fetchModels()
         try {
             val reply = complete("Hello", "Respond concisely with: 'Raijin Cloud Connected.'", 0.1f)
             Pair(true, reply)
         } catch (e: Exception) {
             val msg = e.message ?: "Connection test failed"
             if (msg.contains("404") || msg.contains("not found", ignoreCase = true)) {
+                val (modelsOk, models) = fetchModels()
                 if (modelsOk && models.isNotEmpty()) {
                     Pair(false, "API Key & Endpoint Verified! However, model '${config.model}' was not found (404). Tap 'Fetch Models' to choose from ${models.size} available models.")
                 } else {

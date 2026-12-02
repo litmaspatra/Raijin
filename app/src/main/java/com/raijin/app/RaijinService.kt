@@ -146,6 +146,18 @@ class RaijinService : Service() {
             svc.handleProactiveSuggestion(id, event)
         }
 
+        /** Routes an island action button press from MainActivity's fallback Island. */
+        fun dispatchIslandAction(traceId: String, actionId: String, payload: String) {
+            val svc = instance ?: return
+            svc.onIslandAction(traceId, actionId, payload)
+        }
+
+        /** Refresh live capability snapshot (e.g. after permissions change in MainActivity). */
+        fun refreshCapabilities() {
+            val svc = instance ?: return
+            svc.publishCapabilitySnapshot()
+        }
+
         /** TM-9: quiet island flash (no TTS), e.g. a conditional reminder cancelled on reply. */
         fun showIslandInfo(text: String) {
             val svc = instance ?: return
@@ -173,6 +185,9 @@ class RaijinService : Service() {
     private lateinit var sttEngine: STTEngine
     private var morningReceiver: MorningBriefTrigger? = null
     private var telemetryReceiver: BroadcastReceiver? = null
+    private var networkCallback: android.net.ConnectivityManager.NetworkCallback? = null
+    private lateinit var userPrefsStore: com.raijin.app.prefs.UserPreferencesStore
+    private lateinit var cloudClient: com.raijin.app.cloud.FailoverCloudReasoningPort
 
     // Island state owned by the service; HudOverlay reads this as a StateFlow.
     private val _islandState = MutableStateFlow<IslandState>(IslandState.Idle)
@@ -223,20 +238,16 @@ class RaijinService : Service() {
         serviceScope.launch {
             runCatching { database.memoryDao().purgeHot() }
         }
+        userPrefsStore = com.raijin.app.prefs.UserPreferencesStore(this)
         val memoryAdapter = RoomRaijinMemoryAdapter(database.memoryDao(), database.appAliasDao(), permissionBroker,
             com.raijin.app.contact.ContactResolver(
                 permissionBroker, database.contactEntityDao(), database.correctionEntryDao(),
                 historySignals = {
-                    // CT-5: call-history ranking, on-device, owner-switchable in Settings.
-                    if (com.raijin.app.prefs.UserPreferencesStore(applicationContext).useContactHistory)
+                    if (userPrefsStore.useContactHistory)
                         com.raijin.app.contact.CallHistorySignals.load(applicationContext)
                     else emptyMap()
                 },
             ))
-        // ME-5: STRICT confirmation mode asks before reversible actions.
-        // Strictness only ADDS asks; egress, install and dangerous-permission
-        // consents are never relaxed by any strictness level.
-        val userPrefsStore = com.raijin.app.prefs.UserPreferencesStore(this)
         actuator = AndroidActuator(this, permissionBroker, actionExecutor, database,
             confirmReversible = { actionType ->
                 if (userPrefsStore.confirmationStrictness != com.raijin.app.prefs.UserPreferencesStore.ConfirmationStrictness.STRICT) {
@@ -245,38 +256,36 @@ class RaijinService : Service() {
                     val answer = try {
                         askOwnerForSkill("Strict mode: allow ${actionType.name.lowercase().replace('_', ' ')}?", "", "Allow")
                     } catch (e: Exception) {
-                        "" // timeout or cancel fails closed
+                        ""
                     }
                     answer.trim().lowercase() in AFFIRMATIVE_ANSWERS
                 }
             },
         )
         tts = RaijinTTS(this)
-        tts.addressProvider = { com.raijin.app.prefs.UserPreferencesStore(this).addressTerm }
+        tts.addressProvider = { userPrefsStore.addressTerm }
         webSearchClient = WebSearchClient(this)
         sttEngine = STTEngine(this, serviceScope)
 
-        // 2. Initialize provider registry + failover cloud bridge (PRD BR-2..BR-4).
-        //    Falls back to the legacy single-provider config until the multi-provider
-        //    settings UI lands, so Settings keeps working unchanged.
         val providerRegistry = com.raijin.app.cloud.ProviderRegistryStore(this)
-        val cloudClient = com.raijin.app.cloud.FailoverCloudReasoningPort(providerRegistry)
+        cloudClient = com.raijin.app.cloud.FailoverCloudReasoningPort(providerRegistry)
 
-        // 3. Instantiate in-process Brain & Skills Engine
         brain = RaijinBrain(
             memory = memoryAdapter,
             actuator = actuator,
             cloudReasoning = cloudClient,
             speakSentence = { sentence -> tts.speakQueued(sentence) },
             cloudContext = {
-                val prefs = com.raijin.app.prefs.UserPreferencesStore(this)
-                if (!prefs.shareContextWithCloud) {
+                if (!userPrefsStore.shareContextWithCloud) {
                     ""
                 } else {
-                    val facts = database.memoryDao().getAll().filter { it.kind == "FACT" }.map { it.text }
+                    val facts = database.memoryDao().getRecent(50)
+                        .filter { it.kind == "FACT" }
+                        .take(30)
+                        .map { it.text }
                     val skills = runCatching { skillRunner.manifests() }.getOrDefault(emptyList())
                         .map { io.raijin.brain.CloudContext.Entry(it.name, it.description) }
-                    io.raijin.brain.CloudContext.build(facts, prefs.addressTerm, skills)
+                    io.raijin.brain.CloudContext.build(facts, userPrefsStore.addressTerm, skills)
                 }
             },
         )
@@ -298,27 +307,9 @@ class RaijinService : Service() {
             skillEngine.seedDefaultsIfEmpty()
         }
 
-        // Supply live capability snapshot
-        brain.submitCapabilitySnapshot(
-            CapabilitySnapshot(
-                microphoneAvailable = permissionBroker.canRecordAudio(),
-                contactsAvailable = permissionBroker.canReadContacts(),
-                phoneCallAvailable = permissionBroker.canCallPhone(),
-                storageAvailable = permissionBroker.canReadStorage(),
-                networkAvailable = run {
-                    val cm = getSystemService(android.net.ConnectivityManager::class.java)
-                    cm?.activeNetwork != null
-                },
-                localCodingAvailable = false,
-                cloudCodingEnabled = true,
-                deviceRegionIso = run {
-                    val sim = (getSystemService(TELEPHONY_SERVICE) as? android.telephony.TelephonyManager)
-                        ?.simCountryIso?.trim()?.uppercase()
-                    if (!sim.isNullOrEmpty()) sim
-                    else java.util.Locale.getDefault().country.trim().uppercase().takeIf { it.length == 2 }
-                },
-            ),
-        )
+        // Supply live capability snapshot and observe network changes
+        publishCapabilitySnapshot()
+        registerNetworkCallback()
 
         // 4. Attach HUD Overlay
         hudOverlay = HudOverlay(this)
@@ -438,6 +429,7 @@ class RaijinService : Service() {
                 // MainActivity start path (no action): app is foreground, so this
                 // is the safe point to promote a boot-fallback service to mic type.
                 promoteMicFgsTypeIfEligible()
+                publishCapabilitySnapshot()
                 // Wake word ("hey <name>"): idle unless the owner turned it on in Settings.
                 if (wakeListener == null) {
                     wakeListener = com.raijin.app.wake.WakeWordListener(
@@ -463,6 +455,12 @@ class RaijinService : Service() {
         }
         telemetryReceiver?.let {
             try { unregisterReceiver(it) } catch (_: Exception) {}
+        }
+        networkCallback?.let { cb ->
+            runCatching {
+                getSystemService(android.net.ConnectivityManager::class.java)?.unregisterNetworkCallback(cb)
+            }
+            networkCallback = null
         }
         sttEngine.stop()
         _globalIslandState.value = IslandState.Idle
@@ -732,7 +730,9 @@ class RaijinService : Service() {
                 )
                 val feedback = "Recorded to memory: $fact"
                 _islandState.value = IslandState.Done(feedback)
-                tts.speak("Got it, boss. I'll remember that.")
+                val term = (userPrefsStore.addressTerm ?: "").trim()
+                val greeting = if (term.isNotEmpty()) "Got it, $term. I'll remember that." else "Got it. I'll remember that."
+                tts.speak(greeting)
                 delay(2500L)
                 if (_islandState.value is IslandState.Done) _islandState.value = IslandState.Idle
                 return@launch
@@ -1003,12 +1003,55 @@ class RaijinService : Service() {
             this, android.Manifest.permission.RECORD_AUDIO,
         ) == android.content.pm.PackageManager.PERMISSION_GRANTED
 
-    private fun baseFgsType(): Int {
-        var fgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            fgsType = fgsType or ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+    private fun publishCapabilitySnapshot(networkAvailableOverride: Boolean? = null) {
+        if (!::brain.isInitialized) return
+        val netOk = networkAvailableOverride ?: run {
+            val cm = getSystemService(android.net.ConnectivityManager::class.java)
+            cm?.activeNetwork != null
         }
-        return fgsType
+        val regionIso = run {
+            val sim = (getSystemService(TELEPHONY_SERVICE) as? android.telephony.TelephonyManager)
+                ?.simCountryIso?.trim()?.uppercase()
+            if (!sim.isNullOrEmpty()) sim
+            else java.util.Locale.getDefault().country.trim().uppercase().takeIf { it.length == 2 }
+        }
+        brain.submitCapabilitySnapshot(
+            CapabilitySnapshot(
+                microphoneAvailable = permissionBroker.canRecordAudio(),
+                contactsAvailable = permissionBroker.canReadContacts(),
+                phoneCallAvailable = permissionBroker.canCallPhone(),
+                storageAvailable = permissionBroker.canReadStorage(),
+                networkAvailable = netOk,
+                localCodingAvailable = false,
+                cloudCodingEnabled = ::cloudClient.isInitialized && cloudClient.isConfigured,
+                deviceRegionIso = regionIso,
+            ),
+        )
+    }
+
+    private fun registerNetworkCallback() {
+        val cm = getSystemService(android.net.ConnectivityManager::class.java) ?: return
+        val cb = object : android.net.ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: android.net.Network) {
+                publishCapabilitySnapshot(networkAvailableOverride = true)
+            }
+            override fun onLost(network: android.net.Network) {
+                publishCapabilitySnapshot(networkAvailableOverride = false)
+            }
+        }
+        runCatching {
+            cm.registerDefaultNetworkCallback(cb)
+            networkCallback = cb
+        }
+    }
+
+    private fun baseFgsType(): Int {
+        // Avoid FOREGROUND_SERVICE_TYPE_DATA_SYNC (6-hour daily timeout on Android 15).
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+        } else {
+            0
+        }
     }
 
     private fun startForegroundWithTypes(includeMic: Boolean) {

@@ -79,12 +79,13 @@ class AndroidActuator(
     }
 
     private val storageAuditor = StorageAuditor(context)
+    private val userPrefsStore by lazy { com.raijin.app.prefs.UserPreferencesStore(context) }
 
     override suspend fun execute(action: DispatchResult): ActionResult = withContext(Dispatchers.IO) {
         Log.i(TAG, "Executing ActionType: ${action.actionType} [traceId: ${action.traceId}]")
         // ME-3: structured signature only (never args) for the pattern miner.
         runCatching {
-            com.raijin.app.RaijinDatabase.getInstance(this@AndroidActuator.context).interactionLogDao()
+            database.interactionLogDao()
                 .insert(com.raijin.app.memory.InteractionLogEntity(signature = "action:${action.actionType.name}"))
         }.onFailure { Log.w(TAG, "interaction log write failed: ${it.javaClass.simpleName}") }
         if (action.actionType in REVERSIBLE_ACTIONS && confirmReversible != null && !confirmReversible.invoke(action.actionType)) {
@@ -107,13 +108,12 @@ class AndroidActuator(
                 ActionType.DISMISS_ALARM -> executeDismissAlarm(action)
                 ActionType.MUSIC_CONTROL -> executeMusicControl(action)
                 ActionType.MUSIC_FEEDBACK -> executeMusicFeedback(action)
-                // Disabled this release: file deletion is out of release
-                // scope (PRD ST-x is future work). Fails closed with an
-                // unsupported message; no deletion path is reached.
-                ActionType.DELETE_FILES ->
-                    ActionResult.FAILED("Unsupported action in this release: file deletion is disabled")
-                ActionType.FIND_FILE,
-                ActionType.ORGANIZE_FILES -> executeStorageManagement(action)
+                // User-file deletion remains disabled (PRD ST-x); approved
+                // app-cache cleaning (no file targets) runs safely via StorageAuditor.
+                ActionType.DELETE_FILES -> executeCleanCacheOnly(action)
+                ActionType.FIND_FILE -> executeFindFile(action)
+                ActionType.ORGANIZE_FILES ->
+                    ActionResult.FAILED("File organization is not implemented in this release yet.")
                 ActionType.SHARE_FILE,
                 ActionType.SHARE_CONTACT -> executeShare(action)
                 ActionType.WRITE_VAULT_NOTE -> executeWriteVaultNote(action)
@@ -288,22 +288,20 @@ class AndroidActuator(
         }
 
         val callArgs = action.args as? ActionArgs.Call
-        if (callArgs?.speaker == true) {
-            try {
-                val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-                audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
-                audioManager.isSpeakerphoneOn = true
-                Log.d(TAG, "Speakerphone mode enabled for call")
-            } catch (e: Exception) {
-                Log.w(TAG, "Could not force speakerphone: ${e.message}")
-            }
-        }
+        val wantSpeaker = callArgs?.speaker == true
+        val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        val prevAudioMode = audioManager?.mode
 
         return try {
             val uri = Uri.parse("tel:${Uri.encode(phoneNumber)}")
             val telecom = context.getSystemService(Context.TELECOM_SERVICE) as? TelecomManager
             if (telecom != null) {
-                telecom.placeCall(uri, Bundle())
+                val extras = Bundle().apply {
+                    if (wantSpeaker) {
+                        putBoolean(TelecomManager.EXTRA_START_CALL_WITH_SPEAKERPHONE, true)
+                    }
+                }
+                telecom.placeCall(uri, extras)
             } else {
                 val intent = Intent(Intent.ACTION_CALL, uri).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -312,6 +310,9 @@ class AndroidActuator(
             }
             ActionResult.EXECUTED()
         } catch (e: Exception) {
+            if (wantSpeaker && audioManager != null && prevAudioMode != null) {
+                runCatching { audioManager.mode = prevAudioMode }
+            }
             ActionResult.FAILED("Call placement failed: ${e.message}")
         }
     }
@@ -655,8 +656,9 @@ class AndroidActuator(
             dao.markFired(r.id)
             names += r.text
         }
-        speak("Cancelled ${matches.size} reminder(s): ${names.joinToString(", ")}.")
-        return ActionResult.EXECUTED()
+        val summary = "Cancelled ${matches.size} reminder(s): ${names.joinToString(", ")}."
+        speak(summary)
+        return ActionResult.EXECUTED(summary)
     }
 
     private suspend fun executeListReminders(): ActionResult {
@@ -664,8 +666,9 @@ class AndroidActuator(
             .filter { it.triggerTime != null }
             .sortedBy { it.triggerTime }
         if (unfired.isEmpty()) {
-            speak("You have no pending reminders.")
-            return ActionResult.EXECUTED()
+            val emptyMsg = "You have no pending reminders."
+            speak(emptyMsg)
+            return ActionResult.EXECUTED(emptyMsg)
         }
         val fmt = java.time.format.DateTimeFormatter.ofPattern("EEE h:mm a")
         val lines = unfired.take(5).map { r ->
@@ -673,8 +676,9 @@ class AndroidActuator(
             "${r.text} at ${zdt.format(fmt)}"
         }
         val more = if (unfired.size > 5) " And ${unfired.size - 5} more." else ""
-        speak("You have ${unfired.size} pending reminder(s). ${lines.joinToString(". ")}.$more")
-        return ActionResult.EXECUTED()
+        val summary = "You have ${unfired.size} pending reminder(s). ${lines.joinToString(". ")}.$more"
+        speak(summary)
+        return ActionResult.EXECUTED(summary)
     }
 
     /**
@@ -844,13 +848,10 @@ class AndroidActuator(
             // Now-playing reads the active player's MediaController session
             // (honest failure when none is visible or access is off).
             MusicCommand.NOW_PLAYING -> return mediaSessionCommander.nowPlaying()
-            // The framework session API exposes no repeat control (only
-            // media3/compat do), and media keys cannot express it - repeat
-            // becomes real with Raijin's own Media3 player (MU-1).
-            MusicCommand.REPEAT ->
-                return ActionResult.FAILED(
-                    "Repeat needs Raijin's own music player, which is still being built. I can pause, skip, or change the volume meanwhile.",
-                )
+            MusicCommand.REPEAT -> {
+                com.raijin.app.media.RaijinPlayerService.toggleRepeat(context)
+                return ActionResult.EXECUTED("Toggled repeat mode on Raijin player.")
+            }
             else -> Unit
         }
 
@@ -886,7 +887,7 @@ class AndroidActuator(
      * empty: the caller falls back to the app's own search.
      */
     private suspend fun lookupAndOpen(query: String, preferSong: Boolean, musicApp: Boolean): ActionResult? {
-        if (!com.raijin.app.prefs.UserPreferencesStore(context).onlineMediaLookup) return null
+        if (!userPrefsStore.onlineMediaLookup) return null
         val hits = withContext(Dispatchers.IO) { com.raijin.app.media.YouTubeLookup.search(query) }
         val hit = hits?.let { com.raijin.app.media.YouTubeLookup.pick(it, preferSong) } ?: return null
         val pkg = if (musicApp) "com.google.android.apps.youtube.music" else "com.google.android.youtube"
@@ -946,19 +947,54 @@ class AndroidActuator(
 
     // ── Storage Management ────────────────────────────────────────────────────
 
-    private fun executeStorageManagement(action: DispatchResult): ActionResult {
+    private fun executeCleanCacheOnly(action: DispatchResult): ActionResult {
         val fileTargets = action.targets.filterIsInstance<ActionTarget.File>()
         if (fileTargets.isNotEmpty()) {
-            // Execution boundary: user-file deletion is disabled this release,
-            // for EVERY action type routed here (FIND_FILE/ORGANIZE_FILES
-            // included - a find must never delete). Restore with PRD ST-6.
-            return ActionResult.FAILED("File deletion is disabled in this release")
+            // User-file deletion stays strictly disabled this release.
+            return ActionResult.FAILED("Unsupported action in this release: user file deletion is disabled")
         }
-
-        // Ambient approved junk & cache cleaning via StorageAuditor
         val freedBytes = storageAuditor.cleanApproved(setOf("internal_cache", "external_cache", "logs_cache"))
-        Log.i(TAG, "Storage cleaned: ${StorageAuditor.formatBytes(freedBytes)} approved junk pruned. User files safe.")
-        return ActionResult.EXECUTED()
+        val formatted = StorageAuditor.formatBytes(freedBytes)
+        Log.i(TAG, "Storage cleaned: $formatted approved app cache pruned. User files safe.")
+        return ActionResult.EXECUTED("Cleaned $formatted of app cache. Your personal files were not touched.")
+    }
+
+    /** Read-only file search across MediaStore; never modifies or deletes files. */
+    private fun executeFindFile(action: DispatchResult): ActionResult {
+        val query = action.targets.filterIsInstance<ActionTarget.File>().firstOrNull()?.displayName?.trim()
+        if (query.isNullOrBlank()) {
+            return ActionResult.FAILED("Tell me which filename to search for.")
+        }
+        return try {
+            val uri = MediaStore.Files.getContentUri("external")
+            val projection = arrayOf(MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.RELATIVE_PATH)
+            val selection = "${MediaStore.MediaColumns.DISPLAY_NAME} LIKE ?"
+            val args = arrayOf("%$query%")
+            val matches = mutableListOf<String>()
+            context.contentResolver.query(
+                uri,
+                projection,
+                selection,
+                args,
+                "${MediaStore.MediaColumns.DATE_MODIFIED} DESC",
+            )?.use { cursor ->
+                val nameCol = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+                val pathCol = cursor.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
+                while (cursor.moveToNext() && matches.size < 5) {
+                    val name = if (nameCol >= 0) cursor.getString(nameCol) else continue
+                    val rel = if (pathCol >= 0) cursor.getString(pathCol).orEmpty() else ""
+                    matches += if (rel.isNotBlank()) "$name ($rel)" else name
+                }
+            }
+            if (matches.isEmpty()) {
+                ActionResult.FAILED("No files matching '$query' found.")
+            } else {
+                ActionResult.EXECUTED("Found ${matches.size} file(s): ${matches.joinToString(", ")}")
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "File search failed: ${e.message}")
+            ActionResult.FAILED("Could not search files: ${e.message}")
+        }
     }
 
     // ── Sharing ───────────────────────────────────────────────────────────────
@@ -990,14 +1026,25 @@ class AndroidActuator(
 
     private suspend fun executeShare(action: DispatchResult): ActionResult {
         val fileTarget = action.targets.filterIsInstance<ActionTarget.File>().firstOrNull()
-        return if (fileTarget != null) {
-            when (val res = actionExecutor.execute("share_file", mapOf("file_path" to fileTarget.ref))) {
+        if (fileTarget != null) {
+            return when (val res = actionExecutor.execute("share_file", mapOf("file_path" to fileTarget.ref))) {
                 is ActionExecutor.Result.Success -> ActionResult.EXECUTED()
                 is ActionExecutor.Result.Denied -> ActionResult.DENIED(res.reason)
                 is ActionExecutor.Result.Failure -> ActionResult.FAILED(res.error)
             }
-        } else {
-            ActionResult.EXECUTED()
         }
+        val contactTarget = action.targets.filterIsInstance<ActionTarget.Contact>().firstOrNull()
+        if (contactTarget != null) {
+            val phone = contactTarget.ref.removePrefix("contact:")
+            val shareText = listOfNotNull(contactTarget.displayName, phone.takeIf { it.isNotBlank() }).joinToString(" — ")
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_TEXT, shareText)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(Intent.createChooser(intent, "Share contact").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            return ActionResult.EXECUTED("Opened share sheet for ${contactTarget.displayName ?: phone}.")
+        }
+        return ActionResult.FAILED("Nothing specified to share.")
     }
 }

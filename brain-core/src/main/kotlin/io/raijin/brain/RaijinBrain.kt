@@ -130,7 +130,7 @@ class RaijinBrain(
                 val ack = if (label != null) {
                     "Noted. I won't pick $label for that name again."
                 } else {
-                    "Noted, boss."
+                    "Noted."
                 }
                 emit(IslandVisualState.Done(ack))
                 return DispatchResult(
@@ -465,6 +465,19 @@ class RaijinBrain(
                     result
                 }
 
+                is ParsedIntent.FindFile -> {
+                    val result = DispatchResult(
+                        traceId = traceId,
+                        actionType = ActionType.FIND_FILE,
+                        targets = listOf(ActionTarget.File(ref = intent.query, displayName = intent.query)),
+                        confidence = 0.9f,
+                        risk = ActionRisk.LOW,
+                        vocalResponse = "Searching for ${intent.query}.",
+                    )
+                    execute(result)
+                    result
+                }
+
                 is ParsedIntent.CleanStorage -> {
                     val result = DispatchResult(
                         traceId = traceId,
@@ -529,11 +542,35 @@ class RaijinBrain(
                             // lives in the PR body / STATUS.md.
                             val chunker = SentenceChunker()
                             val speak = speakSentence
+                            var bufferedPrefix = ""
+                            var isToolDirective = false
                             val full = cloudReasoning.completeStreaming(
                                 prompt = SessionContextPrompt.build(rawText, sessionTurns),
                                 systemPrompt = Persona.systemPrompt +
+                                    CloudToolRouter.SYSTEM_INSTRUCTIONS +
                                     (runCatching { cloudContext?.invoke() }.getOrNull().orEmpty()),
                             ) { delta ->
+                                if (isToolDirective) return@completeStreaming
+                                if (bufferedPrefix.length < 10) {
+                                    bufferedPrefix += delta
+                                    val t = bufferedPrefix.trimStart()
+                                    if (t.startsWith("ACTION:", ignoreCase = true)) {
+                                        isToolDirective = true
+                                        return@completeStreaming
+                                    }
+                                    if (t.length < 7 && "ACTION:".startsWith(t, ignoreCase = true)) {
+                                        return@completeStreaming
+                                    }
+                                    if (speak != null) {
+                                        for (sentence in chunker.feed(bufferedPrefix)) {
+                                            spokeWhileStreaming = true
+                                            speak(sentence)
+                                            _islandState.value = IslandVisualState.Thinking(taskLabel = sentence, mode = ProcessingMode.CLOUD_GENERAL)
+                                        }
+                                    }
+                                    bufferedPrefix = "FLUSHED_0123456789"
+                                    return@completeStreaming
+                                }
                                 if (speak != null) {
                                     for (sentence in chunker.feed(delta)) {
                                         spokeWhileStreaming = true
@@ -542,7 +579,13 @@ class RaijinBrain(
                                     }
                                 }
                             }
-                            if (speak != null) {
+                            if (!isToolDirective && speak != null) {
+                                if (bufferedPrefix.isNotEmpty() && bufferedPrefix != "FLUSHED_0123456789") {
+                                    for (sentence in chunker.feed(bufferedPrefix)) {
+                                        spokeWhileStreaming = true
+                                        speak(sentence)
+                                    }
+                                }
                                 for (sentence in chunker.finish()) {
                                     spokeWhileStreaming = true
                                     speak(sentence)
@@ -557,6 +600,10 @@ class RaijinBrain(
                                 confidence = 0.0f,
                                 vocalResponse = "Cloud reasoning encountered an error.",
                             )
+                        }
+                        val toolCmd = CloudToolRouter.extractCommand(answer)
+                        if (toolCmd != null && ReflexParser.parse(toolCmd) !is ParsedIntent.Unknown) {
+                            return@track processUtterance(toolCmd, traceId)
                         }
                         emit(IslandVisualState.Done(feedbackLine = answer, spokenAlready = spokeWhileStreaming))
                         sessionTurns.record(
@@ -1130,10 +1177,12 @@ class RaijinBrain(
                     val undo = actionResult.undoAction
                     if (undo != null) {
                         // TM-7: surface the undo chip instead of a plain Done.
+                        val nowMs = System.currentTimeMillis()
+                        pendingUndo.entries.removeIf { it.value.expiresAtMs <= nowMs }
                         val token = UUID.randomUUID().toString()
                         pendingUndo[token] = PendingUndo(
                             action = undo,
-                            expiresAtMs = System.currentTimeMillis() + actionResult.undoWindowMs,
+                            expiresAtMs = nowMs + actionResult.undoWindowMs,
                         )
                         emit(
                             IslandVisualState.Undoable(
@@ -1347,6 +1396,8 @@ private sealed interface ParsedIntent {
     /** NT-5: "kya notifications aaye?" — answered locally from the buffer. */
     data class NotificationQuery(val appFilter: String? = null) : ParsedIntent
 
+    data class FindFile(val query: String) : ParsedIntent
+
     data object CleanStorage : ParsedIntent
 
     /** TM-2: system Clock alarm. */
@@ -1372,7 +1423,27 @@ private sealed interface ParsedIntent {
 
 private object ReflexParser {
     private val message = Regex(
-        pattern = """^(?:message|send message to|sms|text|send sms to)\s+([^:]+):\s*(.+)$""",
+        pattern = """^(?:message|send message to|sms|text|send sms to|whatsapp|send whatsapp to)\s+([^:]+):\s*(.+)$""",
+        option = RegexOption.IGNORE_CASE,
+    )
+    private val voiceMessage = Regex(
+        pattern = """^(?:message|send message to|sms|text|send sms to|whatsapp|send whatsapp to)\s+(.+?)\s+(?:saying|that)\s+(.+)$""",
+        option = RegexOption.IGNORE_CASE,
+    )
+    private val hindiWhatsapp = Regex(
+        pattern = """^(.+?)\s+ko\s+(?:whatsapp|message|sms)\s+(?:karo|bhejo|bhej do|likho)\s+(.+)$""",
+        option = RegexOption.IGNORE_CASE,
+    )
+    private val hindiCall = Regex(
+        pattern = """^(.+?)\s+ko\s+(?:(speaker\s+(?:pe|par)\s+)?)?(?:call|phone|fon)\s+(?:karo|laga do|lagao|milao)(?:\s+(speaker\s+(?:pe|par)))?$""",
+        option = RegexOption.IGNORE_CASE,
+    )
+    private val findFileEn = Regex(
+        pattern = """^(?:find|search|locate)\s+(?:my\s+|the\s+)?files?\s+(?:named\s+|called\s+)?(.+)$""",
+        option = RegexOption.IGNORE_CASE,
+    )
+    private val findFileHi = Regex(
+        pattern = """^(.+?)\s+file\s+(?:dhundo|dhundho|nikalo|search\s+karo)$""",
         option = RegexOption.IGNORE_CASE,
     )
     private val open = Regex(
@@ -1497,10 +1568,39 @@ private object ReflexParser {
         message.matchEntire(text)?.let { match ->
             val name = match.groupValues[1].trim()
             val body = match.groupValues[2].trim()
-            val channel = if (text.startsWith("sms", ignoreCase = true) || text.startsWith("send sms", ignoreCase = true)) {
-                MessageChannel.SMS
-            } else {
-                MessageChannel.AUTO
+            val channel = when {
+                text.startsWith("whatsapp", ignoreCase = true) || text.startsWith("send whatsapp", ignoreCase = true) ->
+                    MessageChannel.WHATSAPP
+                text.startsWith("sms", ignoreCase = true) || text.startsWith("send sms", ignoreCase = true) ->
+                    MessageChannel.SMS
+                else -> MessageChannel.AUTO
+            }
+            if (name.isNotBlank() && body.isNotBlank()) {
+                return ParsedIntent.Message(name, body, channel)
+            }
+        }
+        voiceMessage.matchEntire(text)?.let { match ->
+            val name = match.groupValues[1].trim()
+            val body = match.groupValues[2].trim()
+            val channel = when {
+                text.startsWith("whatsapp", ignoreCase = true) || text.startsWith("send whatsapp", ignoreCase = true) ->
+                    MessageChannel.WHATSAPP
+                text.startsWith("sms", ignoreCase = true) || text.startsWith("send sms", ignoreCase = true) ->
+                    MessageChannel.SMS
+                else -> MessageChannel.AUTO
+            }
+            if (name.isNotBlank() && body.isNotBlank()) {
+                return ParsedIntent.Message(name, body, channel)
+            }
+        }
+        hindiWhatsapp.matchEntire(text)?.let { match ->
+            val name = match.groupValues[1].trim()
+            val body = match.groupValues[2].trim()
+            val lower = text.lowercase()
+            val channel = when {
+                " whatsapp " in lower -> MessageChannel.WHATSAPP
+                " sms " in lower -> MessageChannel.SMS
+                else -> MessageChannel.AUTO
             }
             if (name.isNotBlank() && body.isNotBlank()) {
                 return ParsedIntent.Message(name, body, channel)
@@ -1532,6 +1632,19 @@ private object ReflexParser {
                 rest = rest.dropLast(" on speaker".length).trim()
             }
             if (rest.isNotBlank()) return ParsedIntent.Call(rest, speaker)
+        }
+        hindiCall.matchEntire(text)?.let { match ->
+            val name = match.groupValues[1].trim()
+            val speaker = match.groupValues[2].isNotBlank() || match.groupValues[3].isNotBlank()
+            if (name.isNotBlank()) return ParsedIntent.Call(name, speaker)
+        }
+        findFileEn.matchEntire(text)?.let { match ->
+            val q = match.groupValues[1].trim().trimEnd('.', '?', '!')
+            if (q.isNotBlank()) return ParsedIntent.FindFile(q)
+        }
+        findFileHi.matchEntire(text)?.let { match ->
+            val q = match.groupValues[1].trim().trimEnd('.', '?', '!')
+            if (q.isNotBlank()) return ParsedIntent.FindFile(q)
         }
 
         // Music controls (MU-4: English + Hindi/Hinglish transport forms)
@@ -1926,7 +2039,7 @@ private object ReflexParser {
             t = t.replace(Regex("""\b${Regex.escape(word)}\b""", RegexOption.IGNORE_CASE), " ")
         }
         var cleaned = t.replace(Regex("\\s+"), " ").trim().trimEnd(',', '.')
-        if (cleaned.endsWith(" ko", ignoreCase = true)) cleaned = cleaned.dropLast(4).trimEnd()
+        if (cleaned.endsWith(" ko", ignoreCase = true)) cleaned = cleaned.dropLast(3).trimEnd()
         return cleaned
     }
 
