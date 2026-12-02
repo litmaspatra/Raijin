@@ -15,11 +15,15 @@ import org.robolectric.annotation.Config
 @Config(sdk = [34])
 class AppAccessControlTest {
 
-    private fun freshStore(): UserPreferencesStore {
-        val ctx = ApplicationProvider.getApplicationContext<Context>()
-        ctx.getSharedPreferences("raijin_user_prefs", Context.MODE_PRIVATE).edit().clear().commit()
-        return UserPreferencesStore(ctx)
+    @org.junit.Before
+    fun clearPrefs() {
+        ApplicationProvider.getApplicationContext<Context>()
+            .getSharedPreferences("raijin_user_prefs", Context.MODE_PRIVATE)
+            .edit().clear().commit()
     }
+
+    private fun freshStore(): UserPreferencesStore =
+        UserPreferencesStore(ApplicationProvider.getApplicationContext())
 
     @Test
     fun blockedAppsDefaultToEmpty() {
