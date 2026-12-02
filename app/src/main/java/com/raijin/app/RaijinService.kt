@@ -186,6 +186,7 @@ class RaijinService : Service() {
     private var morningReceiver: MorningBriefTrigger? = null
     private var telemetryReceiver: BroadcastReceiver? = null
     private var networkCallback: android.net.ConnectivityManager.NetworkCallback? = null
+    private var countingJob: kotlinx.coroutines.Job? = null
     private lateinit var userPrefsStore: com.raijin.app.prefs.UserPreferencesStore
     private lateinit var cloudClient: com.raijin.app.cloud.FailoverCloudReasoningPort
 
@@ -270,10 +271,37 @@ class RaijinService : Service() {
         val providerRegistry = com.raijin.app.cloud.ProviderRegistryStore(this)
         cloudClient = com.raijin.app.cloud.FailoverCloudReasoningPort(providerRegistry)
 
+        // Strict egress consent gate: ask the owner before sending any request off the phone.
+        val consentGatedCloud = object : io.raijin.contract.CloudReasoningPort {
+            override val isConfigured: Boolean get() = cloudClient.isConfigured
+            private suspend fun requestEgressConsent(promptPreview: String): Boolean {
+                val snippet = promptPreview.replace(Regex("""\s+"""), " ").take(80)
+                val answer = try {
+                    askOwnerForSkill("Send to Cloud AI? \"$snippet\" Say yes to allow.", "", "Send")
+                } catch (_: Exception) {
+                    ""
+                }
+                return answer.trim().lowercase() in AFFIRMATIVE_ANSWERS
+            }
+            override suspend fun complete(prompt: String, systemPrompt: String?, temperature: Float): String {
+                if (!requestEgressConsent(prompt)) throw java.io.IOException("Cancelled: nothing was sent off the phone.")
+                return cloudClient.complete(prompt, systemPrompt, temperature)
+            }
+            override suspend fun completeStreaming(
+                prompt: String,
+                systemPrompt: String?,
+                temperature: Float,
+                onDelta: (String) -> Unit,
+            ): String {
+                if (!requestEgressConsent(prompt)) throw java.io.IOException("Cancelled: nothing was sent off the phone.")
+                return cloudClient.completeStreaming(prompt, systemPrompt, temperature, onDelta)
+            }
+        }
+
         brain = RaijinBrain(
             memory = memoryAdapter,
             actuator = actuator,
-            cloudReasoning = cloudClient,
+            cloudReasoning = consentGatedCloud,
             speakSentence = { sentence -> tts.speakQueued(sentence) },
             cloudContext = {
                 if (!userPrefsStore.shareContextWithCloud) {
@@ -490,8 +518,13 @@ class RaijinService : Service() {
         tts.speak(spoken) {
             val stillAsking = (_islandState.value as? IslandState.NeedsInput)?.traceId == traceId
             if (!stillAsking) return@speak
+            val listenWindowMs = if (sttEngine.usesWhisper()) {
+                maxOf(io.raijin.brain.FollowUpPolicy.WINDOW_MS, 20_000L)
+            } else {
+                io.raijin.brain.FollowUpPolicy.WINDOW_MS
+            }
             val windowJob = serviceScope.launch {
-                delay(io.raijin.brain.FollowUpPolicy.WINDOW_MS)
+                delay(listenWindowMs)
                 sttEngine.stop()
             }
             sttEngine.startListening(
@@ -594,10 +627,152 @@ class RaijinService : Service() {
 
     // ── Command Processing ──────────────────────────────────────────────────
 
+    private fun cancelCountingIfRunning(): Boolean {
+        val job = countingJob ?: return false
+        countingJob = null
+        job.cancel()
+        tts.stop()
+        return true
+    }
+
+    private fun startCountingAloud(spec: io.raijin.brain.CountAloudParser.CountSpec) {
+        cancelCountingIfRunning()
+        countingJob = serviceScope.launch(Dispatchers.IO) {
+            try {
+                var current = spec.start
+                var spoken = 0
+                val total = spec.totalCount
+                while (true) {
+                    if (!kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]!!.isActive) break
+                    spoken++
+                    kotlinx.coroutines.withContext(Dispatchers.Main) {
+                        _islandState.value = IslandState.Acting("Counting: $current ($spoken/$total)")
+                    }
+                    tts.speakBlocking(current.toString())
+                    if (current == spec.end) break
+                    current += spec.step
+                }
+                kotlinx.coroutines.withContext(Dispatchers.Main) {
+                    if (countingJob != null) {
+                        _islandState.value = IslandState.Done("Counted to ${spec.end}.")
+                        delay(2000L)
+                        if (_islandState.value is IslandState.Done) _islandState.value = IslandState.Idle
+                    }
+                }
+            } catch (_: kotlinx.coroutines.CancellationException) {
+                kotlinx.coroutines.withContext(Dispatchers.Main) {
+                    _islandState.value = IslandState.Done("Stopped counting.")
+                }
+            } finally {
+                countingJob = null
+            }
+        }
+    }
+
+    private suspend fun tryHandleBuiltInTimeAndCron(text: String): Boolean {
+        val lower = text.trim().lowercase().trimEnd('.', '!', '?')
+        com.raijin.app.time.BuiltInTimeEngine.ensureLoaded(this)
+
+        // Stopwatch voice controls
+        val swReply = when (lower) {
+            "start stopwatch", "start the stopwatch", "stopwatch start", "stopwatch chalao" -> {
+                com.raijin.app.time.BuiltInTimeEngine.startStopwatch()
+                "Stopwatch started."
+            }
+            "pause stopwatch", "stop stopwatch", "pause the stopwatch", "stop the stopwatch", "stopwatch ruko" -> {
+                val st = com.raijin.app.time.BuiltInTimeEngine.pauseStopwatch()
+                "Stopwatch paused at ${com.raijin.app.time.BuiltInTimeEngine.formatMillis(st.elapsedMs())}."
+            }
+            "lap", "lap stopwatch", "stopwatch lap", "record lap" -> {
+                val lap = com.raijin.app.time.BuiltInTimeEngine.lapStopwatch()
+                "Lap recorded at ${com.raijin.app.time.BuiltInTimeEngine.formatMillis(lap)}."
+            }
+            "reset stopwatch", "clear stopwatch", "stopwatch reset" -> {
+                com.raijin.app.time.BuiltInTimeEngine.resetStopwatch()
+                "Stopwatch reset."
+            }
+            else -> null
+        }
+        if (swReply != null) {
+            _islandState.value = IslandState.Done(swReply)
+            tts.speak(swReply)
+            delay(3000L)
+            if (_islandState.value is IslandState.Done) _islandState.value = IslandState.Idle
+            return true
+        }
+
+        // Built-in Calendar: list events
+        if (lower in setOf("what's on my calendar", "whats on my calendar", "show my calendar", "my calendar", "list calendar events", "show my events", "upcoming events", "mere events batao")) {
+            val events = com.raijin.app.time.BuiltInTimeEngine.upcomingEvents(this, 5)
+            val msg = if (events.isEmpty()) {
+                "Your Raijin calendar has no upcoming events."
+            } else {
+                val lines = events.joinToString(". ") { "${it.title} on ${com.raijin.app.time.BuiltInTimeEngine.formatEventTime(it.startEpochMs)}" }
+                "You have ${events.size} upcoming event(s): $lines."
+            }
+            _islandState.value = IslandState.Done(msg)
+            tts.speak(msg)
+            delay(5000L)
+            if (_islandState.value is IslandState.Done) _islandState.value = IslandState.Idle
+            return true
+        }
+
+        // Built-in Calendar: add event ("add calendar event <title> <time>")
+        val addEventRe = Regex("""^(?:add|create|schedule)\s+(?:a\s+)?(?:calendar\s+)?event\s+(.+)$""", RegexOption.IGNORE_CASE)
+        addEventRe.matchEntire(text.trim())?.let { m ->
+            val body = m.groupValues[1].trim()
+            val parsed = io.raijin.brain.HinglishTimeParser.parse(body, java.time.ZonedDateTime.now())
+            val startMs = parsed?.triggerAt?.toInstant()?.toEpochMilli() ?: (System.currentTimeMillis() + 3600_000L)
+            val title = if (parsed != null) {
+                body.replace(parsed.matchedFragment, "", ignoreCase = true).replace(Regex("""\s+"""), " ").trim().ifBlank { body }
+            } else body
+            com.raijin.app.time.BuiltInTimeEngine.addEvent(this, title, startMs)
+            val msg = "Added '$title' to Raijin calendar for ${com.raijin.app.time.BuiltInTimeEngine.formatEventTime(startMs)}."
+            _islandState.value = IslandState.Done(msg)
+            tts.speak(msg)
+            delay(4000L)
+            if (_islandState.value is IslandState.Done) _islandState.value = IslandState.Idle
+            return true
+        }
+
+        // Hermes-style Scheduled Task (Cron): "schedule task every <N> minutes/hours to <command>"
+        val cronRe = Regex("""^schedule\s+(?:a\s+)?task\s+every\s+(\d+)\s*(minute|minutes|min|hour|hours|hr|day|days)\s+(?:to\s+)?(.+)$""", RegexOption.IGNORE_CASE)
+        cronRe.matchEntire(text.trim())?.let { m ->
+            val amount = m.groupValues[1].toLongOrNull() ?: 60L
+            val unit = m.groupValues[2].lowercase()
+            val cmd = m.groupValues[3].trim()
+            val mins = when {
+                unit.startsWith("day") -> amount * 1440L
+                unit.startsWith("hour") || unit.startsWith("hr") -> amount * 60L
+                else -> amount
+            }
+            val task = com.raijin.app.cron.ScheduledTaskStore.add(this, cmd.take(28), cmd, mins)
+            val msg = if (task.risky) "Saved '${task.name}' but it is OFF. It could send, call or change things, so open Time & Tasks and enable it to confirm. It will still ask before each run."
+            else "Scheduled read-only task '${task.name}' every ${task.intervalMinutes} minutes."
+            _islandState.value = IslandState.Done(msg)
+            tts.speak(msg)
+            delay(4000L)
+            if (_islandState.value is IslandState.Done) _islandState.value = IslandState.Idle
+            return true
+        }
+
+        return false
+    }
+
     fun handleUserUtterance(text: String, traceId: String, alternatives: List<String> = listOf(text)) {
         serviceScope.launch {
             Log.d(TAG, "Processing utterance: '$text' [traceId: $traceId]")
             val trimmed = text.trim()
+
+            if (countingJob?.isActive == true) {
+                val lower = trimmed.lowercase()
+                if (lower in setOf("stop", "cancel", "ruko", "band karo", "stop counting")) {
+                    cancelCountingIfRunning()
+                    _islandState.value = IslandState.Done("Stopped counting.")
+                    return@launch
+                }
+                cancelCountingIfRunning()
+            }
 
             // STT phase 0: decide which recognizer hypothesis the intent probes
             // interpret. The selection is a PROPOSED interpretation only — every
@@ -794,18 +969,38 @@ class RaijinService : Service() {
                 return@launch
             }
 
-            // 4z. Obsidian: "what is inside my folder" is answered on the phone from the
-            //     selected vault, before the web-research reflex can take "what is ...".
-            if (io.raijin.brain.VaultQueryParser.matches(effective)) {
-                recordInteraction("obsidian_query")
-                handleVaultQuery(traceId)
+            // 4x. Built-in Stopwatch, Calendar & Hermes Scheduled Tasks (100% local)
+            if (tryHandleBuiltInTimeAndCron(effective)) {
+                recordInteraction("time_or_cron")
                 return@launch
             }
 
-            // 5. Direct Web Research reflex: "search for...", "who is...", "what is..."
+            // 4y. Feature 1: Streaming count aloud ("count to 10", "count to 100", "10 tak gino")
+            io.raijin.brain.CountAloudParser.parse(effective)?.let { countSpec ->
+                recordInteraction("count_aloud")
+                startCountingAloud(countSpec)
+                return@launch
+            }
+
+            // 4z. Obsidian: list, read, or search the selected vault on-device
+            io.raijin.brain.VaultQueryParser.parse(effective)?.let { vaultQuery ->
+                recordInteraction("obsidian_query")
+                handleVaultQuery(vaultQuery, traceId)
+                return@launch
+            }
+
+            // 5. Direct Web Research reflex (asks explicit consent before sending off-phone)
             if (isSearchQuery(effective)) {
                 recordInteraction("web_search")
                 val query = extractSearchQuery(effective)
+                val consent = try {
+                    askOwnerForSkill("Search the web for \"$query\"? This sends your query off the phone. Say yes to allow.", traceId, "Search")
+                } catch (_: Exception) { "" }
+                if (consent.trim().lowercase() !in AFFIRMATIVE_ANSWERS) {
+                    _islandState.value = IslandState.Done("Cancelled. Nothing sent.")
+                    tts.speak("Okay, nothing was sent.")
+                    return@launch
+                }
                 _islandState.value = IslandState.Thinking("Researching $query…")
                 val searchResult = webSearchClient.research(query)
                 _islandState.value = IslandState.Done(searchResult.summary)
@@ -852,7 +1047,13 @@ class RaijinService : Service() {
     }
 
     private fun isSearchQuery(text: String): Boolean {
-        val lower = text.lowercase()
+        val lower = text.lowercase().trim()
+        val localHints = listOf(
+            "maps", "map ", "storage", "file", "files", "download", "obsidian", "vault",
+            "note", "notes", "time", "date", "day", "alarm", "timer", "stopwatch",
+            "countdown", "reminder", "calendar", "schedule", "event", "playing", "song",
+        )
+        if (localHints.any { it in lower }) return false
         return lower.startsWith("search ") ||
                lower.startsWith("search for ") ||
                lower.startsWith("research ") ||
@@ -1080,11 +1281,11 @@ class RaijinService : Service() {
 
     // ── OB-3: Obsidian note flow ────────────────────────────────────────────
 
-    /** Read-only, on-phone answer to "what is inside my Obsidian folder". Nothing is sent anywhere. */
-    private suspend fun handleVaultQuery(traceId: String) {
-        val fs = com.raijin.app.obsidian.ObsidianVaultStore(this).openFs()
+    /** Read-only, on-phone Obsidian vault list, read, and search. Nothing leaves the phone. */
+    private suspend fun handleVaultQuery(query: io.raijin.brain.VaultQueryParser.VaultQuery, traceId: String) {
+        val fs = com.raijin.app.obsidian.ObsidianVaultStore(this).openFs(requireWrite = false)
         if (fs == null) {
-            val msg = "Pick your vault folder in Raijin settings first, boss."
+            val msg = "Pick your Obsidian vault folder in Settings first."
             _islandState.value = IslandState.Failed(msg)
             tts.speak(msg)
             return
@@ -1093,7 +1294,43 @@ class RaijinService : Service() {
             val index = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                 com.raijin.app.obsidian.VaultIndex.scan(fs)
             }
-            io.raijin.brain.VaultQueryParser.summarize(index.folders, index.notes.keys.toList())
+            when (query) {
+                is io.raijin.brain.VaultQueryParser.VaultQuery.ListVault -> {
+                    io.raijin.brain.VaultQueryParser.summarize(index.folders, index.notes.keys.toList())
+                }
+                is io.raijin.brain.VaultQueryParser.VaultQuery.ReadNote -> {
+                    val needle = query.titleQuery.lowercase()
+                    val match = index.notes.entries.firstOrNull { it.key.equals(needle, ignoreCase = true) }
+                        ?: index.notes.entries.firstOrNull { it.key.lowercase().contains(needle) }
+                    if (match == null) {
+                        "I couldn't find a note matching '${query.titleQuery}' in your vault."
+                    } else {
+                        val content = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                            fs.read(match.value)
+                        }.orEmpty().trim()
+                        if (content.isEmpty()) "Note '${match.key}' is empty."
+                        else "${match.key}: ${content.replace(Regex("""\s+"""), " ").take(360)}"
+                    }
+                }
+                is io.raijin.brain.VaultQueryParser.VaultQuery.SearchVault -> {
+                    val needle = query.query.lowercase()
+                    val matchedTitles = mutableListOf<String>()
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        for ((title, relPath) in index.notes) {
+                            if (title.lowercase().contains(needle)) {
+                                matchedTitles += title
+                                continue
+                            }
+                            if (matchedTitles.size < 8) {
+                                val text = fs.read(relPath).orEmpty()
+                                if (text.contains(needle, ignoreCase = true)) matchedTitles += title
+                            }
+                        }
+                    }
+                    if (matchedTitles.isEmpty()) "No notes in your vault matched '${query.query}'."
+                    else "Found ${matchedTitles.size} note(s) for '${query.query}': ${matchedTitles.take(6).joinToString(", ")}."
+                }
+            }
         } catch (e: Exception) {
             "I could not read the vault folder: ${e.javaClass.simpleName}."
         }
@@ -1118,19 +1355,11 @@ class RaijinService : Service() {
         rawUtterance: String,
         traceId: String,
     ) {
-        val cloud = authoringCloud
-        if (cloud == null) {
-            _islandState.value = IslandState.Failed("No cloud brain configured")
-            tts.speak("I need a configured cloud brain to draft notes, boss.")
-            return
-        }
-
-        // 1. Vault folder: picked by the owner in Settings (Android folder picker),
-        //    never typed, spoken or guessed. Unset or access removed -> say so and stop.
+        // 1. Vault folder: picked by the owner in Settings (Android folder picker).
         val vaultStore = com.raijin.app.obsidian.ObsidianVaultStore(this)
-        val vaultFs = vaultStore.openFs()
+        val vaultFs = vaultStore.openFs(requireWrite = true)
         if (vaultFs == null) {
-            val msg = "Pick your vault folder in Raijin settings first. Nothing was written."
+            val msg = "Pick your Obsidian vault folder with write access in Settings first. Nothing was written."
             _islandState.value = IslandState.Failed(msg)
             tts.speak(msg)
             return
@@ -1138,7 +1367,9 @@ class RaijinService : Service() {
 
         // 2. Read-only scan of the real vault structure.
         val index = try {
-            com.raijin.app.obsidian.VaultIndex.scan(vaultFs)
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                com.raijin.app.obsidian.VaultIndex.scan(vaultFs)
+            }
         } catch (e: Exception) {
             val msg = "I could not read the vault folder: ${e.javaClass.simpleName}."
             _islandState.value = IslandState.Failed(msg)
@@ -1146,42 +1377,49 @@ class RaijinService : Service() {
             return
         }
 
-        // 3. Pre-send consent: the exact outbound set, verbatim.
-        val endpoint = runCatching {
-            java.net.URI(OpenAiConfigStore(this).load().baseUrl).host
-        }.getOrNull()?.takeIf { it.isNotBlank() } ?: "your configured cloud"
-        // What leaves is the extracted note text (from the hypothesis the
-        // resolver chose), disclosed verbatim — not the raw trigger phrase.
-        val outbound = io.raijin.brain.NoteDraftConsent.plan(
-            provider = "CloudBrain",
-            recipient = endpoint,
-            utterance = req.body,
+        val snapshotForDraft = io.raijin.brain.NoteProposalPlanner.VaultSnapshot(
             folders = index.folders,
-            titles = index.notes.keys.sorted(),
+            notes = index.notes,
+            dailyNoteFilenames = index.conventions.dailyNoteFilenames,
+            wikilinksUsed = index.conventions.wikilinksUsed,
         )
-        val sendConsent = try {
-            askOwnerForSkill(
-                outbound.disclosureLines().joinToString(" ") + " Say yes to send.",
-                traceId,
-                "Send",
-            )
-        } catch (e: com.raijin.app.skill.SkillAskBridge.AskCancelledException) { null }
-        if (sendConsent == null || !io.raijin.brain.skills.ToolEgressPolicy.isConsent(sendConsent)) {
-            _islandState.value = IslandState.Done("Nothing sent")
-            tts.speak("Okay, nothing was sent.")
-            return
-        }
 
-        // 4. Cloud draft.
-        _islandState.value = IslandState.Thinking("Drafting notes…")
-        val response = try {
-            cloud(io.raijin.brain.NoteDraftPrompt.build(outbound), null)
-        } catch (e: Exception) {
-            _islandState.value = IslandState.Failed("Draft failed: ${e.javaClass.simpleName}")
-            tts.speak("The draft request failed, boss. Nothing was written.")
-            return
+        // 3. Offline-first Obsidian drafting (splits ideas, preserves uncertainty, adds real [[wikilinks]]).
+        //    If a cloud brain is configured, optionally offer cloud drafting behind explicit pre-send consent;
+        //    declining cloud or having no cloud seamlessly drafts 100% offline.
+        val cloud = authoringCloud?.takeIf { cloudClient.isConfigured }
+        var drafts: List<io.raijin.brain.NoteProposalPlanner.DraftNote> = emptyList()
+        if (cloud != null) {
+            val endpoint = runCatching {
+                java.net.URI(OpenAiConfigStore(this).load().baseUrl).host
+            }.getOrNull()?.takeIf { it.isNotBlank() } ?: "your configured cloud"
+            val outbound = io.raijin.brain.NoteDraftConsent.plan(
+                provider = "CloudBrain",
+                recipient = endpoint,
+                utterance = req.body,
+                folders = index.folders,
+                titles = index.notes.keys.sorted(),
+            )
+            val sendConsent = try {
+                askOwnerForSkill(
+                    outbound.disclosureLines().joinToString(" ") + " Say yes for cloud draft, or no to draft offline.",
+                    traceId,
+                    "Send",
+                )
+            } catch (_: com.raijin.app.skill.SkillAskBridge.AskCancelledException) { null }
+            if (sendConsent != null && io.raijin.brain.skills.ToolEgressPolicy.isConsent(sendConsent)) {
+                _islandState.value = IslandState.Thinking("Drafting notes…")
+                val response = runCatching {
+                    cloud(io.raijin.brain.NoteDraftPrompt.build(outbound), null)
+                }.getOrNull()
+                if (response != null) {
+                    drafts = io.raijin.brain.NoteDraftParser.parse(response)
+                }
+            }
         }
-        val drafts = io.raijin.brain.NoteDraftParser.parse(response)
+        if (drafts.isEmpty()) {
+            drafts = io.raijin.brain.ObsidianOfflineSkill.draftOffline(req.body, snapshotForDraft)
+        }
         if (drafts.isEmpty()) {
             _islandState.value = IslandState.Failed("No usable draft")
             tts.speak("The drafter returned nothing I could use. Nothing was written.")

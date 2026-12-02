@@ -1,11 +1,20 @@
 package com.raijin.app.media
 
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.net.Uri
+import android.os.Build
 import android.util.Log
+import androidx.core.app.NotificationCompat
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.session.MediaSession
@@ -41,12 +50,55 @@ class RaijinPlayerService : MediaSessionService() {
     private var openArtist: String? = null
     private var openDurationMs: Long = 0L
 
+    private fun ensureChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = getSystemService(NotificationManager::class.java)
+            if (nm?.getNotificationChannel(CHANNEL_MUSIC) == null) {
+                nm?.createNotificationChannel(
+                    NotificationChannel(CHANNEL_MUSIC, "Raijin Music Playback", NotificationManager.IMPORTANCE_LOW),
+                )
+            }
+        }
+    }
+
+    private fun buildPlayerNotification(title: String?, artist: String?): Notification {
+        ensureChannel()
+        return NotificationCompat.Builder(this, CHANNEL_MUSIC)
+            .setSmallIcon(android.R.drawable.ic_media_play)
+            .setContentTitle(title?.takeIf { it.isNotBlank() } ?: "Raijin Player")
+            .setContentText(artist?.takeIf { it.isNotBlank() } ?: "Playing local audio")
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .build()
+    }
+
+    private fun promoteForeground(title: String? = null, artist: String? = null) {
+        val notif = buildPlayerNotification(title, artist)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(PLAYER_NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+            } else {
+                startForeground(PLAYER_NOTIF_ID, notif)
+            }
+        }.onFailure { e ->
+            Log.w(TAG, "Player startForeground fallback: ${e.message}")
+            runCatching { startForeground(PLAYER_NOTIF_ID, notif) }
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
-        val p = ExoPlayer.Builder(this).build().apply {
-            // Pause for calls/other audio, resume when the focus comes back.
-            setHandleAudioBecomingNoisy(true)
-        }
+        promoteForeground()
+        val audioAttrs = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
+            .build()
+        val p = ExoPlayer.Builder(this)
+            .setAudioAttributes(audioAttrs, true)
+            .build()
+            .apply {
+                setHandleAudioBecomingNoisy(true)
+            }
         p.addListener(object : Player.Listener {
             // A track change (skip, replace, auto-advance) discontinues the
             // old item: its end position is the honest "how much was heard".
@@ -93,10 +145,16 @@ class RaijinPlayerService : MediaSessionService() {
                     }
                     Player.STATE_ENDED -> {
                         val id = openTrackId ?: return
-                        // Natural completion: the whole track was heard.
                         recordEnd(id, openDurationMs)
                     }
                 }
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                Log.e(TAG, "ExoPlayer playback error: ${error.errorCodeName} — ${error.message}", error)
+                eventTracker.onOpenAbandoned()
+                openTrackId = null
+                openDurationMs = 0L
             }
         })
         player = p
@@ -137,6 +195,7 @@ class RaijinPlayerService : MediaSessionService() {
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = mediaSession
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        promoteForeground(intent?.getStringExtra(EXTRA_TITLE), intent?.getStringExtra(EXTRA_ARTIST))
         when (intent?.action) {
             ACTION_PLAY_TRACK -> {
                 val uri = intent.getStringExtra(EXTRA_URI)
@@ -195,9 +254,23 @@ class RaijinPlayerService : MediaSessionService() {
         const val EXTRA_URI = "com.raijin.app.media.extra.URI"
         const val EXTRA_TITLE = "com.raijin.app.media.extra.TITLE"
         const val EXTRA_ARTIST = "com.raijin.app.media.extra.ARTIST"
+        private const val CHANNEL_MUSIC = "raijin_music_playback"
+        private const val PLAYER_NOTIF_ID = 42
         private const val TAG = "RaijinPlayerService"
 
-        /** Ask the player service to start a local library track. */
+        private fun startServiceCompat(context: Context, intent: Intent) {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "startForegroundService failed (${e.javaClass.simpleName}), trying startService")
+                runCatching { context.startService(intent) }
+            }
+        }
+
         fun playTrack(context: Context, track: LibraryTrack) {
             val intent = Intent(context, RaijinPlayerService::class.java).apply {
                 action = ACTION_PLAY_TRACK
@@ -205,15 +278,14 @@ class RaijinPlayerService : MediaSessionService() {
                 putExtra(EXTRA_TITLE, track.title)
                 putExtra(EXTRA_ARTIST, track.artist)
             }
-            context.startForegroundService(intent)
+            startServiceCompat(context, intent)
         }
 
-        /** Toggle single-track repeat on Raijin's Media3 player. */
         fun toggleRepeat(context: Context) {
             val intent = Intent(context, RaijinPlayerService::class.java).apply {
                 action = ACTION_TOGGLE_REPEAT
             }
-            context.startForegroundService(intent)
+            startServiceCompat(context, intent)
         }
     }
 }

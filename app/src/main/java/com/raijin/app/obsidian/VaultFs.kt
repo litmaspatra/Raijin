@@ -73,20 +73,30 @@ class SafVaultFs(context: Context, private val tree: Uri) : VaultFs {
 
     private data class Child(val id: String, val name: String, val isDir: Boolean)
 
+    fun canQueryRoot(): Boolean = runCatching {
+        val uri = DocumentsContract.buildChildDocumentsUriUsingTree(tree, rootDocId)
+        cr.query(uri, arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID), null, null, null)?.use { true } ?: false
+    }.getOrDefault(false)
+
     private fun children(parentId: String): List<Child> {
         val uri = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parentId)
         val out = mutableListOf<Child>()
-        cr.query(
-            uri,
-            arrayOf(
-                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-                DocumentsContract.Document.COLUMN_MIME_TYPE,
-            ),
-            null, null, null,
-        )?.use { c ->
-            while (c.moveToNext()) {
-                out += Child(c.getString(0), c.getString(1) ?: "", c.getString(2) == DocumentsContract.Document.MIME_TYPE_DIR)
+        runCatching {
+            cr.query(
+                uri,
+                arrayOf(
+                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                    DocumentsContract.Document.COLUMN_MIME_TYPE,
+                ),
+                null, null, null,
+            )?.use { c ->
+                while (c.moveToNext()) {
+                    val docId = c.getString(0) ?: continue
+                    val name = c.getString(1) ?: ""
+                    val mime = c.getString(2) ?: ""
+                    out += Child(docId, name, mime == DocumentsContract.Document.MIME_TYPE_DIR)
+                }
             }
         }
         return out

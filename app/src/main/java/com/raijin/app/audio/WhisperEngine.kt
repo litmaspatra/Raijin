@@ -59,26 +59,22 @@ class WhisperEngine(
         job = scope.launch(Dispatchers.Default) {
             val minBuf = AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
             val frameSize = SAMPLE_RATE * 30 / 1000
-            val rec = try {
-                AudioRecord(
-                    MediaRecorder.AudioSource.VOICE_RECOGNITION, SAMPLE_RATE,
-                    AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
-                    maxOf(minBuf, frameSize * 8) * 2,
-                )
-            } catch (e: Exception) {
-                Log.w(TAG, "mic init failed: ${e.javaClass.simpleName}")
-                WhisperStore(context).lastProblem = "mic init failed: ${e.javaClass.simpleName}"
-                withContext(Dispatchers.Main) { onError(SttFailure.MIC_UNAVAILABLE) }
-                return@launch
-            }
-            if (rec.state != AudioRecord.STATE_INITIALIZED) {
-                WhisperStore(context).lastProblem = "recorder not initialised (state ${rec.state})"
-                rec.release()
+            val bufBytes = maxOf(minBuf, frameSize * 8) * 2
+
+            fun createRecorder(source: Int): AudioRecord? = try {
+                val r = AudioRecord(source, SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, bufBytes)
+                if (r.state == AudioRecord.STATE_INITIALIZED) r else { r.release(); null }
+            } catch (_: Exception) { null }
+
+            val rec = createRecorder(MediaRecorder.AudioSource.VOICE_RECOGNITION)
+                ?: createRecorder(MediaRecorder.AudioSource.MIC)
+            if (rec == null) {
+                WhisperStore(context).lastProblem = "recorder not initialised on VOICE_RECOGNITION or MIC"
                 withContext(Dispatchers.Main) { onError(SttFailure.MIC_UNAVAILABLE) }
                 return@launch
             }
             val pcm = ArrayList<ShortArray>()
-            val ep = EnergyEndpointer()
+            val ep = EnergyEndpointer(minRms = 180.0, endSilenceMs = 950, noSpeechTimeoutMs = 9000)
             var micProblem: String? = null
             var stateAfterStart: Int? = null
             var reads = 0
@@ -154,11 +150,32 @@ class WhisperEngine(
             for (c in pcm) { c.copyInto(all, o); o += c.size }
             var failure = SttFailure.TRANSCRIBE_FAILED
             var ranOk = false
+            val padSamples = SAMPLE_RATE / 4
+            var firstVoice = 0
+            var lastVoice = all.size
+            for (i in all.indices) {
+                if (kotlin.math.abs(all[i].toInt()) > 250) {
+                    firstVoice = (i - padSamples).coerceAtLeast(0)
+                    break
+                }
+            }
+            for (i in all.lastIndex downTo firstVoice) {
+                if (kotlin.math.abs(all[i].toInt()) > 250) {
+                    lastVoice = (i + padSamples).coerceAtMost(all.size)
+                    break
+                }
+            }
+            val trimmedPcm = if (lastVoice > firstVoice + 1600) all.copyOfRange(firstVoice, lastVoice) else all
+
             val text = try {
                 val h = ensureLoaded()
                 com.raijin.app.crash.CrashCapture.breadcrumb(context, "speech: transcribing")
                 val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
-                WhisperNative.nativeTranscribe(h, EnergyEndpointer.toFloat(all), language, threads).trim().also { ranOk = true }
+                val raw = WhisperNative.nativeTranscribe(h, EnergyEndpointer.toFloat(trimmedPcm), language, threads)
+                raw.replace(Regex("""\[[^\]]*\]|\([^)]*\)"""), " ")
+                    .replace(Regex("""\s+"""), " ")
+                    .trim()
+                    .also { ranOk = true }
             } catch (e: Throwable) {
                 Log.w(TAG, "transcribe failed: ${e.javaClass.simpleName}")
                 WhisperStore(context).lastProblem = "transcribe failed: ${e.javaClass.simpleName} ${e.message?.take(80).orEmpty()}"

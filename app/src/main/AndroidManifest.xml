@@ -187,6 +187,24 @@
             </intent-filter>
         </receiver>
 
+        <!-- Built-in Alarms, Timers & Calendar Event Alerts -->
+        <receiver
+            android:name=".time.BuiltInTimeReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.raijin.app.time.ACTION_TIME_ALERT" />
+            </intent-filter>
+        </receiver>
+
+        <!-- Hermes-style Scheduled Tasks (Cron) -->
+        <receiver
+            android:name=".cron.ScheduledTaskReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.raijin.app.cron.ACTION_RUN_TASK" />
+            </intent-filter>
+        </receiver>
+
         <!-- ME-3: daily pattern mining job -->
         <receiver
             android:name=".memory.PatternJobReceiver"

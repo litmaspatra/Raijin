@@ -66,20 +66,27 @@ class RaijinTTS(context: Context) {
 
     private val utteranceCallbacks = java.util.concurrent.ConcurrentHashMap<String, (Boolean) -> Unit>()
 
+    private enum class ReplyVoice { KOKORO, NATIVE }
+    @Volatile private var activeReplyVoice: ReplyVoice? = null
+    @Volatile private var speechGeneration: Long = 0L
+
     fun speak(rawText: String, onDone: ((Boolean) -> Unit)? = null) {
         val text = addr(rawText)
+        val gen = ++speechGeneration
         queue.clear()
-        // Skip if silent/vibrate
+        activeReplyVoice = null
+        kokoroClient.stop()
+        tts?.stop()
         if (audioManager.ringerMode == AudioManager.RINGER_MODE_SILENT) {
             Log.d(TAG, "Ringer silent — skipping speech synthesis")
             onDone?.invoke(true)
             return
         }
 
-        // If English and Kokoro is configured, try Kokoro neural synthesis first
         if (kokoroClient.isAvailable && !isHindi(text)) {
             Log.d(TAG, "Attempting Kokoro voice synthesis...")
             kokoroClient.speak(text) { success ->
+                if (gen != speechGeneration) return@speak
                 if (success) {
                     kokoroConfigStore.lastFallback = null
                     onDone?.invoke(true)
@@ -96,35 +103,59 @@ class RaijinTTS(context: Context) {
         speakWithNativeTts(text, onDone)
     }
 
-    /**
-     * BR-7: queue a sentence behind whatever is already being spoken (no
-     * flush), so a streamed answer is read sentence by sentence.
-     */
     fun speakQueued(rawText: String) {
         val text = addr(rawText)
         if (audioManager.ringerMode == AudioManager.RINGER_MODE_SILENT) return
-        if (!kokoroClient.isAvailable || isHindi(text)) {
-            // Keep order if earlier sentences are still queued for the on-device voice.
-            if (queue.isBusy) { queue.enqueue(text); return }
-            recordFallback(text)
-            speakWithNativeTts(text, null, flush = false)
-            return
+        if (!queue.isBusy) {
+            activeReplyVoice = if (kokoroClient.isAvailable && !isHindi(text)) {
+                ReplyVoice.KOKORO
+            } else {
+                ReplyVoice.NATIVE
+            }
         }
         queue.enqueue(text)
     }
 
-    /** Plays one queued sentence to the end: on-device voice first, then the system voice if that fails. */
+    fun speakBlocking(rawText: String): Boolean {
+        val text = addr(rawText)
+        if (audioManager.ringerMode == AudioManager.RINGER_MODE_SILENT) return true
+        val useKokoro = kokoroClient.isAvailable && !isHindi(text)
+        if (useKokoro) {
+            val done = java.util.concurrent.CountDownLatch(1)
+            var ok = false
+            kokoroClient.speak(text) { success -> ok = success; done.countDown() }
+            done.await(30, java.util.concurrent.TimeUnit.SECONDS)
+            if (ok) {
+                kokoroConfigStore.lastFallback = null
+                return true
+            }
+        }
+        val done = java.util.concurrent.CountDownLatch(1)
+        var ok = false
+        speakWithNativeTts(text, { s -> ok = s; done.countDown() }, flush = true)
+        done.await(15, java.util.concurrent.TimeUnit.SECONDS)
+        return ok
+    }
+
     private fun playQueuedSentence(text: String) {
-        if (kokoroClient.isAvailable && !isHindi(text)) {
+        val gen = speechGeneration
+        val lockedVoice = activeReplyVoice ?: if (kokoroClient.isAvailable && !isHindi(text)) ReplyVoice.KOKORO else ReplyVoice.NATIVE
+        if (lockedVoice == ReplyVoice.KOKORO && kokoroClient.isAvailable && !isHindi(text)) {
             val done = java.util.concurrent.CountDownLatch(1)
             var ok = false
             kokoroClient.speak(text) { success -> ok = success; done.countDown() }
             done.await(90, java.util.concurrent.TimeUnit.SECONDS)
-            if (ok) { kokoroConfigStore.lastFallback = null; return }
+            if (gen != speechGeneration) return
+            if (ok) {
+                kokoroConfigStore.lastFallback = null
+                return
+            }
+            activeReplyVoice = ReplyVoice.NATIVE
             kokoroConfigStore.lastFallback = "system voice used: ${kokoroClient.lastProblem ?: "on-device voice did not finish"}"
         } else {
             recordFallback(text)
         }
+        if (gen != speechGeneration) return
         val done = java.util.concurrent.CountDownLatch(1)
         speakWithNativeTts(text, { done.countDown() }, flush = false)
         done.await(60, java.util.concurrent.TimeUnit.SECONDS)
@@ -193,6 +224,8 @@ class RaijinTTS(context: Context) {
     val isSpeaking: Boolean get() = tts?.isSpeaking == true
 
     fun stop() {
+        speechGeneration++
+        activeReplyVoice = null
         queue.clear()
         utteranceCallbacks.clear()
         kokoroClient.stop()

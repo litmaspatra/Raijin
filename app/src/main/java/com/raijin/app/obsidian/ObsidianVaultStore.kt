@@ -22,23 +22,32 @@ class ObsidianVaultStore(private val context: Context) {
         get() = prefs.getString(KEY_TREE_URI, null)?.takeIf { it.isNotBlank() }?.let(Uri::parse)
         private set(value) = prefs.edit().putString(KEY_TREE_URI, value?.toString()).apply()
 
-    /** Remember a folder the owner just picked and keep read+write access across restarts. */
     fun select(uri: Uri) {
-        context.contentResolver.takePersistableUriPermission(
-            uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
-        )
+        val rw = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        try {
+            context.contentResolver.takePersistableUriPermission(uri, rw)
+        } catch (_: SecurityException) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        }
         treeUri = uri
     }
 
     fun clear() { treeUri = null }
 
-    /** Storage for the selected vault, or null when unset or the grant is gone. */
-    fun openFs(): VaultFs? {
+    fun openFs(requireWrite: Boolean = false): VaultFs? {
         val u = treeUri ?: return null
-        val granted = context.contentResolver.persistedUriPermissions.any {
-            it.uri == u && it.isReadPermission && it.isWritePermission
+        val match = context.contentResolver.persistedUriPermissions.firstOrNull { it.uri == u }
+        if (match != null) {
+            val ok = match.isReadPermission && (!requireWrite || match.isWritePermission)
+            if (ok) return SafVaultFs(context, u)
         }
-        return if (granted) SafVaultFs(context, u) else null
+        if (!requireWrite) {
+            val candidate = runCatching { SafVaultFs(context, u) }.getOrNull()
+            if (candidate != null && candidate.canQueryRoot()) return candidate
+        }
+        return null
     }
 
     /** Short folder label for the UI (last path segment of the picked folder). */

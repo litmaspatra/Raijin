@@ -200,6 +200,7 @@ class MainActivity : ComponentActivity() {
 
 enum class DeckTab(val label: String) {
     COMMANDS("Directives"),
+    TOOLS("Tools"),
     SETTINGS("Settings"),
     MEMORY("Memory"),
     PERMISSIONS("Permissions"),
@@ -1009,6 +1010,13 @@ private fun MasterSettingsAndCommandDeck(
                             }
                         }
 
+                        Spacer(Modifier.height(32.dp))
+                    }
+                }
+
+                DeckTab.TOOLS -> {
+                    item {
+                        com.raijin.app.ui.TimeAndTasksSection()
                         Spacer(Modifier.height(32.dp))
                     }
                 }
