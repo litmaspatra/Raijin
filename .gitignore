@@ -18,3 +18,4 @@ app/src/main/assets/models/
 # Kokoro on-device voice: sherpa-onnx AAR and model files fetched by CI, never committed
 app/libs/
 app/src/main/assets/models/kokoro/
+.kotlin/

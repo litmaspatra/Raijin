@@ -2,4 +2,12 @@
 <resources>
     <string name="app_name">Raijin</string>
     <string name="accessibility_description">Raijin accessibility service for WhatsApp automation</string>
+    <string name="widget_label">Raijin Quick Bar</string>
+    <string name="widget_description">One-tap voice capture or type a directive to Raijin</string>
+    <string name="widget_speak">SPEAK</string>
+    <string name="widget_type">TYPE</string>
+    <string name="tab_directives">Directives</string>
+    <string name="tab_settings">Settings</string>
+    <string name="tab_memory">Memory</string>
+    <string name="tab_permissions">Permissions</string>
 </resources>

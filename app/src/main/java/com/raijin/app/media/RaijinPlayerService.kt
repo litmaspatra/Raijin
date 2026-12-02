@@ -137,12 +137,25 @@ class RaijinPlayerService : MediaSessionService() {
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = mediaSession
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_PLAY_TRACK) {
-            val uri = intent.getStringExtra(EXTRA_URI)
-            if (uri.isNullOrBlank()) {
-                Log.w(TAG, "ACTION_PLAY_TRACK without a uri; ignoring")
-            } else {
-                playNow(uri, intent.getStringExtra(EXTRA_TITLE), intent.getStringExtra(EXTRA_ARTIST))
+        when (intent?.action) {
+            ACTION_PLAY_TRACK -> {
+                val uri = intent.getStringExtra(EXTRA_URI)
+                if (uri.isNullOrBlank()) {
+                    Log.w(TAG, "ACTION_PLAY_TRACK without a uri; ignoring")
+                } else {
+                    playNow(uri, intent.getStringExtra(EXTRA_TITLE), intent.getStringExtra(EXTRA_ARTIST))
+                }
+            }
+            ACTION_TOGGLE_REPEAT -> {
+                val p = player
+                if (p != null) {
+                    p.repeatMode = if (p.repeatMode == Player.REPEAT_MODE_ONE) {
+                        Player.REPEAT_MODE_OFF
+                    } else {
+                        Player.REPEAT_MODE_ONE
+                    }
+                    Log.i(TAG, "Repeat mode toggled to ${p.repeatMode}")
+                }
             }
         }
         return super.onStartCommand(intent, flags, startId)
@@ -178,6 +191,7 @@ class RaijinPlayerService : MediaSessionService() {
 
     companion object {
         const val ACTION_PLAY_TRACK = "com.raijin.app.media.action.PLAY_TRACK"
+        const val ACTION_TOGGLE_REPEAT = "com.raijin.app.media.action.TOGGLE_REPEAT"
         const val EXTRA_URI = "com.raijin.app.media.extra.URI"
         const val EXTRA_TITLE = "com.raijin.app.media.extra.TITLE"
         const val EXTRA_ARTIST = "com.raijin.app.media.extra.ARTIST"
@@ -190,6 +204,14 @@ class RaijinPlayerService : MediaSessionService() {
                 putExtra(EXTRA_URI, track.contentUri)
                 putExtra(EXTRA_TITLE, track.title)
                 putExtra(EXTRA_ARTIST, track.artist)
+            }
+            context.startForegroundService(intent)
+        }
+
+        /** Toggle single-track repeat on Raijin's Media3 player. */
+        fun toggleRepeat(context: Context) {
+            val intent = Intent(context, RaijinPlayerService::class.java).apply {
+                action = ACTION_TOGGLE_REPEAT
             }
             context.startForegroundService(intent)
         }

@@ -4,7 +4,9 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import android.util.Log
+import java.security.InvalidKeyException
 import java.security.KeyStore
+import java.security.UnrecoverableKeyException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -17,14 +19,16 @@ import javax.crypto.spec.GCMParameterSpec
  * leaves secure hardware and is never exported. Secrets are never logged and
  * never backed up (the app already sets allowBackup=false). If the key is
  * invalidated (e.g. lock-screen change), decryption fails closed and the
- * secret is treated as absent rather than falling back to plaintext.
+ * secret is treated as absent rather than falling back to plaintext, while
+ * new encryptions regenerate a fresh key so saving new secrets recovers cleanly.
  */
 class KeystoreSecretStore(
     private val keyAlias: String = "raijin_provider_keys",
 ) {
+    private val lock = Any()
     private val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
 
-    private fun secretKey(): SecretKey {
+    private fun secretKey(): SecretKey = synchronized(lock) {
         (keyStore.getEntry(keyAlias, null) as? KeyStore.SecretKeyEntry)?.let { return it.secretKey }
         val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
         generator.init(
@@ -37,20 +41,46 @@ class KeystoreSecretStore(
                 .setKeySize(256)
                 .build(),
         )
-        return generator.generateKey()
+        generator.generateKey()
+    }
+
+    private fun resetKey() = synchronized(lock) {
+        runCatching {
+            if (keyStore.containsAlias(keyAlias)) {
+                keyStore.deleteEntry(keyAlias)
+            }
+        }
+    }
+
+    private fun encryptOnce(plaintext: String): String {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, secretKey())
+        val iv = cipher.iv
+        val ciphertext = cipher.doFinal(plaintext.toByteArray(Charsets.UTF_8))
+        return Base64.encodeToString(iv + ciphertext, Base64.NO_WRAP)
     }
 
     /** Returns Base64(iv || ciphertext||tag), or null when [plaintext] is blank. */
     fun encrypt(plaintext: String): String? {
         if (plaintext.isBlank()) return null
-        return runCatching {
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.ENCRYPT_MODE, secretKey())
-            val iv = cipher.iv
-            val ciphertext = cipher.doFinal(plaintext.toByteArray(Charsets.UTF_8))
-            Base64.encodeToString(iv + ciphertext, Base64.NO_WRAP)
-        }.onFailure { Log.w(TAG, "Keystore encrypt failed: ${it.javaClass.simpleName}") }
-            .getOrNull()
+        return try {
+            encryptOnce(plaintext)
+        } catch (e: InvalidKeyException) {
+            Log.w(TAG, "Keystore key invalidated during encrypt; regenerating key")
+            resetKey()
+            runCatching { encryptOnce(plaintext) }
+                .onFailure { Log.w(TAG, "Keystore encrypt retry failed: ${it.javaClass.simpleName}") }
+                .getOrNull()
+        } catch (e: UnrecoverableKeyException) {
+            Log.w(TAG, "Keystore key unrecoverable during encrypt; regenerating key")
+            resetKey()
+            runCatching { encryptOnce(plaintext) }
+                .onFailure { Log.w(TAG, "Keystore encrypt retry failed: ${it.javaClass.simpleName}") }
+                .getOrNull()
+        } catch (e: Exception) {
+            Log.w(TAG, "Keystore encrypt failed: ${e.javaClass.simpleName}")
+            null
+        }
     }
 
     /** Decrypts a value produced by [encrypt]; null on blank input or any failure. */

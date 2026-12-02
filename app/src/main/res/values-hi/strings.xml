@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Raijin</string>
+    <string name="widget_label">Raijin क्विक बार</string>
+    <string name="widget_description">एक टैप में बोलें या Raijin को संदेश लिखें</string>
+    <string name="widget_speak">बोलें</string>
+    <string name="widget_type">लिखें</string>
+    <string name="tab_directives">कमांड</string>
+    <string name="tab_settings">सेटिंग्स</string>
+    <string name="tab_memory">मेमोरी</string>
+    <string name="tab_permissions">अनुमतियाँ</string>
+</resources>
