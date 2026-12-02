@@ -969,6 +969,72 @@ class RaijinService : Service() {
                 return@launch
             }
 
+            // 4w. Riding Mode voice commands (100% on-device, never goes to cloud)
+            io.raijin.brain.RidingModePolicy.parseCommand(effective)?.let { ridingCmd ->
+                recordInteraction("riding_mode")
+                val reply = when (ridingCmd) {
+                    io.raijin.brain.RidingModePolicy.RidingCommand.TurnOn ->
+                        com.raijin.app.riding.RidingModeStore.turnOn(this@RaijinService)
+                    io.raijin.brain.RidingModePolicy.RidingCommand.TurnOff ->
+                        com.raijin.app.riding.RidingModeStore.turnOff(this@RaijinService)
+                    io.raijin.brain.RidingModePolicy.RidingCommand.HeadingHome ->
+                        com.raijin.app.riding.RidingModeStore.setHeadingHome(this@RaijinService, true)
+                    io.raijin.brain.RidingModePolicy.RidingCommand.Status -> {
+                        val st = com.raijin.app.riding.RidingModeStore.load(this@RaijinService)
+                        if (st.enabled) {
+                            "Riding mode is on for ${st.selectedContacts.size} contact(s)." +
+                                (if (st.headingHome) " Heading home is set." else "")
+                        } else {
+                            "Riding mode is off."
+                        }
+                    }
+                }
+                _islandState.value = IslandState.Done(reply)
+                tts.speak(reply)
+                delay(3500L)
+                if (_islandState.value is IslandState.Done) _islandState.value = IslandState.Idle
+                return@launch
+            }
+
+            // 4w2. Music player shuffle & playlists (100% local)
+            run {
+                val lowerEff = effective.trim().lowercase().trimEnd('.', '!', '?')
+                if (lowerEff in setOf("shuffle", "shuffle music", "toggle shuffle", "shuffle on", "shuffle off")) {
+                    com.raijin.app.media.RaijinPlayerService.toggleShuffle(this@RaijinService)
+                    val msg = "Toggled shuffle on Raijin player."
+                    _islandState.value = IslandState.Done(msg)
+                    tts.speak(msg)
+                    delay(2500L)
+                    if (_islandState.value is IslandState.Done) _islandState.value = IslandState.Idle
+                    return@launch
+                }
+                val plRe = Regex("""^play\s+playlist\s+(.+)$""", RegexOption.IGNORE_CASE)
+                plRe.matchEntire(effective.trim())?.let { m ->
+                    val plName = m.groupValues[1].trim()
+                    val playlists = com.raijin.app.media.PlaylistStore.list(this@RaijinService)
+                    val found = playlists.firstOrNull { it.name.equals(plName, ignoreCase = true) }
+                        ?: playlists.firstOrNull { it.name.contains(plName, ignoreCase = true) }
+                    val msg = if (found == null) {
+                        "I couldn't find a playlist named '$plName'."
+                    } else {
+                        val allTracks = com.raijin.app.media.LocalMusicProvider.index(this@RaijinService).all()
+                        val byUri = allTracks.associateBy { it.contentUri }
+                        val tracks = found.trackUris.mapNotNull { byUri[it] }
+                        if (tracks.isEmpty()) {
+                            "Playlist '${found.name}' has no playable tracks."
+                        } else {
+                            com.raijin.app.media.RaijinPlayerService.playQueue(this@RaijinService, tracks, 0)
+                            "Playing playlist ${found.name} (${tracks.size} tracks)."
+                        }
+                    }
+                    _islandState.value = IslandState.Done(msg)
+                    tts.speak(msg)
+                    delay(3000L)
+                    if (_islandState.value is IslandState.Done) _islandState.value = IslandState.Idle
+                    return@launch
+                }
+            }
+
             // 4x. Built-in Stopwatch, Calendar & Hermes Scheduled Tasks (100% local)
             if (tryHandleBuiltInTimeAndCron(effective)) {
                 recordInteraction("time_or_cron")

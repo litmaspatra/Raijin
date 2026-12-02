@@ -728,6 +728,43 @@ private fun MasterSettingsAndCommandDeck(
 
                 Spacer(Modifier.height(10.dp))
 
+                // Active Riding Mode Banner with 1-Tap OFF
+                val ridingState by com.raijin.app.riding.RidingModeStore.state.collectAsState()
+                LaunchedEffect(Unit) { com.raijin.app.riding.RidingModeStore.load(context) }
+                if (ridingState.enabled) {
+                    Surface(
+                        color = RaijinGreen.copy(alpha = 0.16f),
+                        border = BorderStroke(1.dp, RaijinGreen),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("🏍️ RIDING MODE ON", color = RaijinGreen, fontFamily = FontFamily.Monospace, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                Text(
+                                    if (ridingState.headingHome) "Heading home · Auto-replying to ${ridingState.selectedContacts.size} contact(s)"
+                                    else "Ringer raised · Auto-replying to ${ridingState.selectedContacts.size} contact(s)",
+                                    color = RaijinWhite,
+                                    fontSize = 10.sp,
+                                )
+                            }
+                            Button(
+                                onClick = { com.raijin.app.riding.RidingModeStore.turnOff(context) },
+                                colors = ButtonDefaults.buttonColors(containerColor = RaijinRed, contentColor = RaijinWhite),
+                                shape = RoundedCornerShape(6.dp),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            ) {
+                                Text("OFF", fontFamily = FontFamily.Monospace, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(10.dp))
+                }
+
                 // Live System Status Strip
                 val grantedCount = listOf(
                     overlayGranted, hasAudio, hasContacts, hasCall, hasSms,
@@ -1016,7 +1053,11 @@ private fun MasterSettingsAndCommandDeck(
 
                 DeckTab.TOOLS -> {
                     item {
-                        com.raijin.app.ui.TimeAndTasksSection()
+                        Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                            com.raijin.app.ui.RidingModeSection()
+                            com.raijin.app.ui.MusicPlayerSection()
+                            com.raijin.app.ui.TimeAndTasksSection()
+                        }
                         Spacer(Modifier.height(32.dp))
                     }
                 }
