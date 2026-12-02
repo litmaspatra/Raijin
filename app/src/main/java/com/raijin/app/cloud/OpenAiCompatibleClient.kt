@@ -71,7 +71,7 @@ class OpenAiCompatibleClient(
             host.startsWith("192.168.") ||
             host.startsWith("10.") ||
             host.startsWith("100.") ||
-            Regex("^172\.(1[6-9]|2[0-9]|3[01])\.").containsMatchIn(host)
+            Regex("^172\\.(1[6-9]|2[0-9]|3[01])\\.").containsMatchIn(host)
     }
 
     private suspend fun executeCancellable(request: Request): Response =

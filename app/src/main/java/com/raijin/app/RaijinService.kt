@@ -730,7 +730,7 @@ class RaijinService : Service() {
                 )
                 val feedback = "Recorded to memory: $fact"
                 _islandState.value = IslandState.Done(feedback)
-                val term = userPrefsStore.addressTerm.trim()
+                val term = (userPrefsStore.addressTerm ?: "").trim()
                 val greeting = if (term.isNotEmpty()) "Got it, $term. I'll remember that." else "Got it. I'll remember that."
                 tts.speak(greeting)
                 delay(2500L)
