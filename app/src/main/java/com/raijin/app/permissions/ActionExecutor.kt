@@ -69,7 +69,10 @@ class ActionExecutor(
      */
     suspend fun execute(type: String, params: Map<String, String>): Result {
         Log.d(TAG, "Executing action: $type with params: $params")
-        val result = when (type) {
+        val blockedReason = blockedTargetReason(type, params)
+        val result = if (blockedReason != null) {
+            Result.Denied(blockedReason)
+        } else when (type) {
             "call"              -> executeCall(params)
             // Recognised but disabled this release: storage cleaning is out of
             // release scope (PRD ST-x is future work). Kept as an explicit
@@ -101,6 +104,19 @@ class ActionExecutor(
                 .insert(com.raijin.app.memory.InteractionLogEntity(signature = "action:$type"))
         }.onFailure { Log.w(TAG, "interaction log write failed: ${it.javaClass.simpleName}") }
         return result
+    }
+
+    /** App Access: refuse actions that target an owner-blocked app. */
+    private fun blockedTargetReason(type: String, params: Map<String, String>): String? {
+        val prefs = com.raijin.app.prefs.UserPreferencesStore(context)
+        if (type == "whatsapp_message" && WHATSAPP_PACKAGES.any(prefs::isAppBlocked)) {
+            return "Blocked by you in Settings > App Access: WhatsApp."
+        }
+        val targetPkg = params["target_package"]
+        if (targetPkg != null && prefs.isAppBlocked(targetPkg)) {
+            return "Blocked by you in Settings > App Access: $targetPkg."
+        }
+        return null
     }
 
     // =========================================================================

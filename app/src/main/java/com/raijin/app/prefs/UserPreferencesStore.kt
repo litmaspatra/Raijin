@@ -121,6 +121,14 @@ class UserPreferencesStore(context: Context) {
     fun isProtectedPath(path: String): Boolean =
         protectedPaths.any { protected -> path == protected || path.startsWith("$protected/") }
 
+    /** Packages the owner has blocked Raijin from touching: no opening, no
+     * notification reads (never even stored), no actions inside them. */
+    var blockedApps: Set<String>
+        get() = prefs.getStringSet(KEY_BLOCKED_APPS, emptySet()) ?: emptySet()
+        set(value) = prefs.edit().putStringSet(KEY_BLOCKED_APPS, value).apply()
+
+    fun isAppBlocked(packageName: String): Boolean = packageName in blockedApps
+
     var quietHoursEnabled: Boolean
         get() = prefs.getBoolean(KEY_QUIET_ENABLED, false)
         set(value) = prefs.edit().putBoolean(KEY_QUIET_ENABLED, value).apply()
@@ -161,6 +169,7 @@ class UserPreferencesStore(context: Context) {
         private const val KEY_ONLINE_LOOKUP = "online_media_lookup"
         private const val KEY_CONTACT_HISTORY = "use_contact_history"
         private const val KEY_CONFIRMATION = "confirmation_strictness"
+        private const val KEY_BLOCKED_APPS = "blocked_apps"
         private const val KEY_PROTECTED_PATHS = "protected_paths"
         private const val KEY_QUIET_ENABLED = "quiet_hours_enabled"
         private const val KEY_QUIET_START = "quiet_hours_start"

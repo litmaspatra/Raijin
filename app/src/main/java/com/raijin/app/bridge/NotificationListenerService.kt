@@ -20,6 +20,8 @@ import kotlinx.coroutines.launch
  * 3. Proactively triggers exact alarms and notifies the floating HUD overlay.
  */
 class NotificationListenerService : NotificationListenerService() {
+    private val userPrefs by lazy { com.raijin.app.prefs.UserPreferencesStore(this) }
+
 
     private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
@@ -124,6 +126,8 @@ class NotificationListenerService : NotificationListenerService() {
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification) {
+        // App Access: a blocked app's notifications are never stored or read.
+        if (userPrefs.isAppBlocked(sbn.packageName)) return
         val extras = sbn.notification.extras
         val title  = extras.getString("android.title") ?: ""
         val text   = extras.getCharSequence("android.text")?.toString() ?: ""
@@ -167,6 +171,7 @@ class NotificationListenerService : NotificationListenerService() {
      */
     private fun cacheNotification(sbn: StatusBarNotification) {
         if (sbn.packageName in EXCLUDED_PACKAGES) return
+        if (userPrefs.isAppBlocked(sbn.packageName)) return
         if (sbn.notification.flags and android.app.Notification.FLAG_GROUP_SUMMARY != 0) return
         val extras = sbn.notification.extras
         val title = extras.getString("android.title") ?: ""

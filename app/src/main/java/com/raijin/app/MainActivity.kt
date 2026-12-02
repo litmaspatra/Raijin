@@ -17,6 +17,8 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -1013,6 +1015,9 @@ private fun MasterSettingsAndCommandDeck(
 
                 DeckTab.SETTINGS -> {
                     item {
+                        AppAccessCard(context)
+                    }
+                    item {
                         Surface(
                             shape = RoundedCornerShape(12.dp),
                             color = RaijinSurface,
@@ -1750,6 +1755,81 @@ private fun TacticalChip(label: String, modifier: Modifier = Modifier, onClick: 
 }
 
 @Composable
+@Composable
+private fun AppAccessCard(context: Context) {
+    val prefs = remember { com.raijin.app.prefs.UserPreferencesStore(context) }
+    var blocked by remember { mutableStateOf(prefs.blockedApps) }
+    val apps = remember {
+        val pm = context.packageManager
+        pm.queryIntentActivities(
+            Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0,
+        ).map { it.activityInfo.packageName to it.loadLabel(pm).toString() }
+            .filter { it.first != context.packageName }
+            .distinctBy { it.first }
+            .sortedBy { it.second.lowercase() }
+    }
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = RaijinSurface,
+        border = BorderStroke(1.dp, RaijinBorderDim),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+                "APP ACCESS",
+                fontFamily = FontFamily.Monospace,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                color = RaijinBlueLight,
+            )
+            Text(
+                "Blocked apps: Raijin will not open them, read their notifications, or act in them.",
+                fontSize = 10.sp,
+                color = RaijinTextDim,
+            )
+            Spacer(Modifier.height(4.dp))
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 320.dp)
+                    .verticalScroll(rememberScrollState()),
+            ) {
+                apps.forEach { (pkg, label) ->
+                    val isBlocked = pkg in blocked
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            label,
+                            color = RaijinWhite,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 12.sp,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            text = if (isBlocked) "BLOCKED" else "ALLOWED",
+                            color = if (isBlocked) RaijinRed else RaijinGreen,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Switch(
+                            checked = isBlocked,
+                            onCheckedChange = { on ->
+                                blocked = if (on) blocked + pkg else blocked - pkg
+                                prefs.blockedApps = blocked
+                            },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
 private fun PermissionRow(name: String, granted: Boolean, onAction: () -> Unit) {
     Row(
         modifier = Modifier.fillMaxWidth(),
