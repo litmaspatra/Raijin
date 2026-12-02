@@ -848,7 +848,7 @@ class RaijinBrain(
         candidates.singleOrNull { it.canonicalName.equals(ans, ignoreCase = true) }?.let { return it }
 
         val stopWords = setOf("the", "one", "call", "number", "contact", "wala", "wali", "ji")
-        val tokens = ans.split(Regex("\s+")).filter { it.isNotBlank() && it !in stopWords }
+        val tokens = ans.split(Regex("""\s+""")).filter { it.isNotBlank() && it !in stopWords }
         if (tokens.isNotEmpty()) {
             val allTokenMatches = candidates.filter { c ->
                 val lowerName = c.canonicalName.lowercase()
