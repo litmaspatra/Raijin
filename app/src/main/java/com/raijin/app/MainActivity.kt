@@ -1755,7 +1755,6 @@ private fun TacticalChip(label: String, modifier: Modifier = Modifier, onClick: 
 }
 
 @Composable
-@Composable
 private fun AppAccessCard(context: Context) {
     val prefs = remember { com.raijin.app.prefs.UserPreferencesStore(context) }
     var blocked by remember { mutableStateOf(prefs.blockedApps) }
@@ -1830,6 +1829,8 @@ private fun AppAccessCard(context: Context) {
     }
 }
 
+
+@Composable
 private fun PermissionRow(name: String, granted: Boolean, onAction: () -> Unit) {
     Row(
         modifier = Modifier.fillMaxWidth(),
