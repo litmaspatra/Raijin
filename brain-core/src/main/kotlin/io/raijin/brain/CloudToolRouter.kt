@@ -13,28 +13,17 @@ object CloudToolRouter {
     private const val PREFIX = "ACTION:"
 
     const val SYSTEM_INSTRUCTIONS: String =
-        "
-
-If the user is asking you to perform a phone action (call, SMS/WhatsApp message, open app, " +
+        "\nIf the user is asking you to perform a phone action (call, SMS/WhatsApp message, open app, " +
             "set alarm/timer/reminder, play/pause/skip music, search maps, or find a file), reply ONLY with a " +
-            "single line starting with 'ACTION: ' followed by a canonical command such as:
-" +
-            "- ACTION: call <name> [on speaker]
-" +
-            "- ACTION: whatsapp <name>: <message>
-" +
-            "- ACTION: sms <name>: <message>
-" +
-            "- ACTION: open <app>
-" +
-            "- ACTION: set alarm for <HH:MM am/pm>
-" +
-            "- ACTION: set timer for <N minutes>
-" +
-            "- ACTION: remind me to <task> <time>
-" +
-            "- ACTION: find file <name>
-" +
+            "single line starting with 'ACTION: ' followed by a canonical command such as:\n" +
+            "- ACTION: call <name> [on speaker]\n" +
+            "- ACTION: whatsapp <name>: <message>\n" +
+            "- ACTION: sms <name>: <message>\n" +
+            "- ACTION: open <app>\n" +
+            "- ACTION: set alarm for <HH:MM am/pm>\n" +
+            "- ACTION: set timer for <N minutes>\n" +
+            "- ACTION: remind me to <task> <time>\n" +
+            "- ACTION: find file <name>\n" +
             "Otherwise, answer normally and concisely without 'ACTION:'."
 
     /** Extracts a canonical command if the reply is a tool directive, else null. */
