@@ -776,8 +776,9 @@ class AndroidActuator(
                 events = events,
                 nowEpochMillis = System.currentTimeMillis(),
             ) ?: return ActionResult.FAILED("I couldn't pick a song right now.")
-            val track = tracks.first { it.contentUri == pick.id }
-            com.raijin.app.media.RaijinPlayerService.playTrack(context, track)
+            val startIdx = tracks.indexOfFirst { it.contentUri == pick.id }.coerceAtLeast(0)
+            val track = tracks[startIdx]
+            com.raijin.app.media.RaijinPlayerService.playQueue(context, tracks.take(80), startIdx.coerceAtMost(79))
             Log.i(TAG, "MU-7 taste pick: ${track.title} (library ${index.size}, events ${events.size})")
             return ActionResult.EXECUTED(
                 "Picking ${track.title}" +

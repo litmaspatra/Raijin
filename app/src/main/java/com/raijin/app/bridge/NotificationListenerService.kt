@@ -139,6 +139,11 @@ class NotificationListenerService : NotificationListenerService() {
 
         cacheNotification(sbn)
 
+        // Riding Mode: auto-reply to WhatsApp messages from selected contacts only (100% on-device).
+        if ((sbn.packageName == "com.whatsapp" || sbn.packageName == "com.whatsapp.w4b") && title.isNotBlank()) {
+            tryRidingModeWhatsAppReply(sbn, title)
+        }
+
         // Proactive detection stays limited to watched communication channels.
         if (sbn.packageName in WATCHED_PACKAGES && title.isNotBlank()) {
             recordWatchedTitle(title)
@@ -147,6 +152,38 @@ class NotificationListenerService : NotificationListenerService() {
                 handleProactivePerception(title, text, sbn.packageName)
             }
         }
+    }
+
+    private fun tryRidingModeWhatsAppReply(sbn: StatusBarNotification, senderTitle: String) {
+        if (sbn.notification.flags and android.app.Notification.FLAG_GROUP_SUMMARY != 0) return
+        val riding = runCatching { com.raijin.app.riding.RidingModeStore.load(applicationContext) }.getOrNull() ?: return
+        if (!riding.enabled) return
+        val matched = io.raijin.brain.RidingModePolicy.matchesSelectedContact(
+            riding.selectedContacts,
+            senderName = senderTitle,
+            phoneNumber = senderTitle,
+        ) ?: return
+        val contactKey = matched.name.ifBlank { matched.phone }.lowercase()
+        if (!com.raijin.app.riding.RidingModeStore.canAutoReplyWhatsApp(contactKey)) return
+
+        val actions = sbn.notification.actions ?: return
+        val replyAction = actions.firstOrNull { act -> act.remoteInputs?.isNotEmpty() == true } ?: return
+        val remoteInput = replyAction.remoteInputs?.firstOrNull() ?: return
+        val replyText = io.raijin.brain.RidingModePolicy.composeMessage(
+            baseText = riding.whatsappReplyText,
+            headingHome = riding.headingHome,
+            headingHomeText = riding.headingHomeText,
+            locationUrl = null, // Location link goes via SMS only
+        )
+        runCatching {
+            val fillIn = android.content.Intent()
+            val bundle = android.os.Bundle().apply { putCharSequence(remoteInput.resultKey, replyText) }
+            android.app.RemoteInput.addResultsToIntent(arrayOf(remoteInput), fillIn, bundle)
+            replyAction.actionIntent.send(applicationContext, 0, fillIn)
+            com.raijin.app.riding.RidingModeStore.markWhatsAppReplied(contactKey)
+            RaijinService.showIslandInfo("Riding auto-reply sent to ${matched.name}")
+            Log.i(TAG, "Riding Mode WhatsApp auto-reply sent to ${matched.name}")
+        }.onFailure { Log.w(TAG, "Riding Mode WhatsApp reply failed: ${it.message}") }
     }
 
     /**
