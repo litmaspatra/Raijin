@@ -136,6 +136,10 @@ class AndroidActuator(
         val appQuery = (target.displayName ?: target.ref).lowercase().trim()
         val pkg = permissionBroker.resolveAppPackage(appQuery, target.spokenAlternatives)
 
+        if (pkg != null && userPrefsStore.isAppBlocked(pkg)) {
+            return ActionResult.DENIED("You've blocked me from ${target.displayName ?: pkg} in Settings > App Access.")
+        }
+
         if (pkg != null) {
             val launchIntent = (context.packageManager.getLaunchIntentForPackage(pkg)
                 ?: context.packageManager.queryIntentActivities(
@@ -330,6 +334,9 @@ class AndroidActuator(
     }
 
     private fun openMapsSearch(query: String): ActionResult {
+        if (userPrefsStore.isAppBlocked("com.google.android.apps.maps")) {
+            return ActionResult.DENIED("You've blocked me from Maps in Settings > App Access.")
+        }
         val intent = Intent(Intent.ACTION_VIEW, Uri.parse(io.raijin.brain.DeepLinks.mapsSearchUri(query))).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             try {
@@ -356,6 +363,9 @@ class AndroidActuator(
     }
 
     private fun openWhatsAppChat(action: DispatchResult, contactName: String): ActionResult {
+        if (userPrefsStore.isAppBlocked("com.whatsapp")) {
+            return ActionResult.DENIED("You've blocked me from WhatsApp in Settings > App Access.")
+        }
         val target = action.targets.filterIsInstance<ActionTarget.Contact>().firstOrNull()
         // Same resolution order as messaging: the confirmed ref first, a fresh
         // lookup by name only as fallback.
@@ -606,6 +616,9 @@ class AndroidActuator(
         val appQuery = (target.displayName ?: target.ref).lowercase().trim()
         val pkg = permissionBroker.resolveAppPackage(appQuery, target.spokenAlternatives)
             ?: return ActionResult.FAILED("Could not find an app named ${target.displayName ?: target.ref}")
+        if (userPrefsStore.isAppBlocked(pkg)) {
+            return ActionResult.DENIED("You've blocked me from ${target.displayName ?: pkg} in Settings > App Access.")
+        }
         return try {
             val intent = Intent(
                 android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,

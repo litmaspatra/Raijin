@@ -81,11 +81,14 @@ class MediaSessionCommander(private val context: Context) {
 
     class ListenerUnavailableException : Exception("notification listener not enabled")
 
+    private val userPrefs by lazy { com.raijin.app.prefs.UserPreferencesStore(context) }
+
     private fun activeControllers(): List<MediaController> {
         val manager = context.getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager
         val component = ComponentName(context, com.raijin.app.bridge.NotificationListenerService::class.java)
         return try {
             manager.getActiveSessions(component)
+                .filterNot { userPrefs.isAppBlocked(it.packageName) }
         } catch (se: SecurityException) {
             throw ListenerUnavailableException()
         }
