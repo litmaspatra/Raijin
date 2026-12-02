@@ -34,6 +34,22 @@ fun TimeAndTasksSection() {
     var newAlarmTime by remember { mutableStateOf("07:00") }
     var newTaskCmd by remember { mutableStateOf("") }
     var newTaskMins by remember { mutableStateOf("60") }
+    var confirmEnable by remember { mutableStateOf<ScheduledTask?>(null) }
+    confirmEnable?.let { t ->
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { confirmEnable = null },
+            title = { Text("Enable this task?") },
+            text = { Text("\"${t.command}\" may send, call or change things. It will ask you before every run.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    ScheduledTaskStore.toggle(context, t.id, true)
+                    cronTasks = ScheduledTaskStore.list(context)
+                    confirmEnable = null
+                }) { Text("Enable") }
+            },
+            dismissButton = { TextButton(onClick = { confirmEnable = null }) { Text("Cancel") } },
+        )
+    }
 
     Column(verticalArrangement = Arrangement.spacedBy(14.dp), modifier = Modifier.fillMaxWidth()) {
         // 1. STOPWATCH
@@ -299,6 +315,11 @@ fun TimeAndTasksSection() {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(task.name, color = if (task.enabled) RaijinWhite else RaijinTextDim, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
                                 Text("Every ${task.intervalMinutes}m · ${task.command}", color = RaijinTextDim, fontSize = 10.sp)
+                            }
+                            if (!task.enabled) {
+                                TextButton(onClick = { confirmEnable = task }) {
+                                    Text("ENABLE", color = RaijinBlueLight, fontFamily = FontFamily.Monospace, fontSize = 10.sp)
+                                }
                             }
                             TextButton(onClick = { RaijinService.dispatchUtterance(task.command) }) {
                                 Text("RUN", color = RaijinBlueLight, fontFamily = FontFamily.Monospace, fontSize = 10.sp)

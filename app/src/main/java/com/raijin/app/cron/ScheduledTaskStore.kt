@@ -2,10 +2,14 @@ package com.raijin.app.cron
 
 import android.app.AlarmManager
 import android.app.PendingIntent
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.util.Log
+import androidx.core.app.NotificationCompat
 import com.raijin.app.RaijinService
 import com.raijin.app.reminder.ReminderBroadcastReceiver
 import org.json.JSONArray
@@ -21,6 +25,7 @@ data class ScheduledTask(
     val enabled: Boolean = true,
     val nextRunMs: Long,
     val lastRunMs: Long = 0L,
+    val risky: Boolean = true,
 )
 
 /**
@@ -48,6 +53,7 @@ object ScheduledTaskStore {
                     enabled = o.optBoolean("enabled", true),
                     nextRunMs = o.optLong("nextRunMs", 0L),
                     lastRunMs = o.optLong("lastRunMs", 0L),
+                    risky = o.optBoolean("risky", true),
                 )
             }
         }.getOrDefault(emptyList())
@@ -59,23 +65,37 @@ object ScheduledTaskStore {
             arr.put(JSONObject().apply {
                 put("id", t.id); put("name", t.name); put("command", t.command)
                 put("intervalMinutes", t.intervalMinutes); put("enabled", t.enabled)
-                put("nextRunMs", t.nextRunMs); put("lastRunMs", t.lastRunMs)
+                put("nextRunMs", t.nextRunMs); put("lastRunMs", t.lastRunMs); put("risky", t.risky)
             })
         }
         File(context.applicationContext.filesDir, FILE_NAME).writeText(arr.toString(2))
     }
 
+    /**
+     * Read-only commands may run unattended. Anything else is "risky" and is saved DISABLED until
+     * the owner enables it (explicit confirm in the UI), and even then only asks before each run.
+     */
+    fun isReadOnly(command: String): Boolean {
+        val c = command.trim().lowercase()
+        val deny = Regex("""\b(send|call|dial|message|msg|sms|whatsapp|text|mail|email|delete|remove|clean|clear|wipe|erase|move|rename|write|post|share|upload|ask|search|google|web|buy|pay|book|order|install|uninstall|open|play|set|add|create|turn|toggle|enable|disable)\b""")
+        if (deny.containsMatchIn(c)) return false
+        val allow = Regex("""^(list|show|read|what|what's|whats|how many|tell me|check|status|summari[sz]e)\b""")
+        return allow.containsMatchIn(c)
+    }
+
     fun add(context: Context, name: String, command: String, intervalMinutes: Long): ScheduledTask = synchronized(lock) {
         val mins = intervalMinutes.coerceAtLeast(15L)
+        val readOnly = isReadOnly(command)
         val task = ScheduledTask(
             name = name.ifBlank { command.take(28) },
             command = command.trim(),
             intervalMinutes = mins,
-            enabled = true,
+            enabled = readOnly,
             nextRunMs = System.currentTimeMillis() + mins * 60_000L,
+            risky = !readOnly,
         )
         save(context, list(context) + task)
-        schedule(context, task)
+        if (task.enabled) schedule(context, task)
         task
     }
 
@@ -140,16 +160,55 @@ object ScheduledTaskStore {
 
 class ScheduledTaskReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action != ACTION_RUN_TASK) return
         val id = intent.getStringExtra(EXTRA_TASK_ID) ?: return
-        val task = ScheduledTaskStore.markRanAndReschedule(context, id) ?: return
-        if (!task.enabled || task.command.isBlank()) return
-        Log.i("ScheduledTaskReceiver", "Running scheduled task '${task.name}'")
-        RaijinService.dispatchUtterance(task.command)
+        when (intent.action) {
+            ACTION_RUN_TASK -> {
+                val task = ScheduledTaskStore.markRanAndReschedule(context, id) ?: return
+                if (!task.enabled || task.command.isBlank()) return
+                if (task.risky) {
+                    askBeforeRunning(context, task)
+                } else {
+                    Log.i("ScheduledTaskReceiver", "Running read-only scheduled task '${task.name}'")
+                    RaijinService.dispatchUtterance(task.command)
+                }
+            }
+            ACTION_CONFIRM_RUN -> {
+                val task = ScheduledTaskStore.list(context).firstOrNull { it.id == id } ?: return
+                val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                nm?.cancel(("cron" + id).hashCode())
+                RaijinService.dispatchUtterance(task.command)
+            }
+        }
+    }
+
+    private fun askBeforeRunning(context: Context, task: ScheduledTask) {
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && nm.getNotificationChannel(CHANNEL_ID) == null) {
+            nm.createNotificationChannel(NotificationChannel(CHANNEL_ID, "Scheduled task approvals", NotificationManager.IMPORTANCE_HIGH))
+        }
+        val confirm = Intent(context, ScheduledTaskReceiver::class.java).apply {
+            action = ACTION_CONFIRM_RUN
+            putExtra(EXTRA_TASK_ID, task.id)
+        }
+        val pi = PendingIntent.getBroadcast(
+            context, ("confirm" + task.id).hashCode(), confirm,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val notif = NotificationCompat.Builder(context, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setContentTitle("Run scheduled task?")
+            .setContentText("${task.name}: ${task.command}")
+            .setStyle(NotificationCompat.BigTextStyle().bigText(task.command))
+            .addAction(0, "Run now", pi)
+            .setAutoCancel(true)
+            .build()
+        runCatching { nm.notify(("cron" + task.id).hashCode(), notif) }
     }
 
     companion object {
         const val ACTION_RUN_TASK = "com.raijin.app.cron.ACTION_RUN_TASK"
+        const val ACTION_CONFIRM_RUN = "com.raijin.app.cron.ACTION_CONFIRM_RUN"
         const val EXTRA_TASK_ID = "task_id"
+        private const val CHANNEL_ID = "raijin_cron_approvals"
     }
 }

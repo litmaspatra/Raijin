@@ -275,7 +275,7 @@ class RaijinService : Service() {
         val consentGatedCloud = object : io.raijin.contract.CloudReasoningPort {
             override val isConfigured: Boolean get() = cloudClient.isConfigured
             private suspend fun requestEgressConsent(promptPreview: String): Boolean {
-                val snippet = promptPreview.replace(Regex("\s+"), " ").take(80)
+                val snippet = promptPreview.replace(Regex("""\s+"""), " ").take(80)
                 val answer = try {
                     askOwnerForSkill("Send to Cloud AI? "$snippet" Say yes to allow.", "", "Send")
                 } catch (_: Exception) {
@@ -724,7 +724,7 @@ class RaijinService : Service() {
             val parsed = io.raijin.brain.HinglishTimeParser.parse(body, java.time.ZonedDateTime.now())
             val startMs = parsed?.triggerAt?.toInstant()?.toEpochMilli() ?: (System.currentTimeMillis() + 3600_000L)
             val title = if (parsed != null) {
-                body.replace(parsed.matchedFragment, "", ignoreCase = true).replace(Regex("\s+"), " ").trim().ifBlank { body }
+                body.replace(parsed.matchedFragment, "", ignoreCase = true).replace(Regex("""\s+"""), " ").trim().ifBlank { body }
             } else body
             com.raijin.app.time.BuiltInTimeEngine.addEvent(this, title, startMs)
             val msg = "Added '$title' to Raijin calendar for ${com.raijin.app.time.BuiltInTimeEngine.formatEventTime(startMs)}."
@@ -747,7 +747,8 @@ class RaijinService : Service() {
                 else -> amount
             }
             val task = com.raijin.app.cron.ScheduledTaskStore.add(this, cmd.take(28), cmd, mins)
-            val msg = "Scheduled task '${task.name}' every ${task.intervalMinutes} minutes."
+            val msg = if (task.risky) "Saved '${task.name}' but it is OFF. It could send, call or change things, so open Time & Tasks and enable it to confirm. It will still ask before each run."
+            else "Scheduled read-only task '${task.name}' every ${task.intervalMinutes} minutes."
             _islandState.value = IslandState.Done(msg)
             tts.speak(msg)
             delay(4000L)
@@ -1308,7 +1309,7 @@ class RaijinService : Service() {
                             fs.read(match.value)
                         }.orEmpty().trim()
                         if (content.isEmpty()) "Note '${match.key}' is empty."
-                        else "${match.key}: ${content.replace(Regex("\s+"), " ").take(360)}"
+                        else "${match.key}: ${content.replace(Regex("""\s+"""), " ").take(360)}"
                     }
                 }
                 is io.raijin.brain.VaultQueryParser.VaultQuery.SearchVault -> {
