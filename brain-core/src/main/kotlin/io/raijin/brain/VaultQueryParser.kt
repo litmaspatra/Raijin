@@ -25,10 +25,42 @@ object VaultQueryParser {
         ),
     )
 
-    fun matches(text: String): Boolean {
-        val t = text.trim()
-        return t.isNotEmpty() && QUERIES.any { it.matches(t) }
+    sealed interface VaultQuery {
+        data object ListVault : VaultQuery
+        data class ReadNote(val titleQuery: String) : VaultQuery
+        data class SearchVault(val query: String) : VaultQuery
     }
+
+    private val READ_PATTERNS = listOf(
+        Regex("""^(?:please\s+)?(?:read|open|show)\s+(?:my\s+|the\s+)?note\s+(?:called\s+|named\s+)?(.+?)(?:\s+(?:from|in)\s+(?:my\s+)?(?:obsidian|vault))?[?.!]?$""", RegexOption.IGNORE_CASE),
+        Regex("""^(?:please\s+)?(?:read|open|show)\s+(.+?)\s+(?:from|in)\s+(?:my\s+)?(?:obsidian|vault)(?:\s+(?:folder|vault))?[?.!]?$""", RegexOption.IGNORE_CASE),
+    )
+
+    private val SEARCH_PATTERNS = listOf(
+        Regex("""^(?:please\s+)?(?:search|find|look\s+up)\s+(?:in\s+)?(?:my\s+|the\s+)?(?:obsidian|vault|notes?)(?:\s+(?:folder|vault))?\s+(?:for|about)\s+(.+?)[?.!]?$""", RegexOption.IGNORE_CASE),
+        Regex("""^(?:please\s+)?(?:search|find|look\s+for)\s+(.+?)\s+in\s+(?:my\s+|the\s+)?(?:obsidian|vault|notes?)(?:\s+(?:folder|vault))?[?.!]?$""", RegexOption.IGNORE_CASE),
+    )
+
+    fun parse(text: String): VaultQuery? {
+        val t = text.trim()
+        if (t.isEmpty()) return null
+        if (QUERIES.any { it.matches(t) }) return VaultQuery.ListVault
+        for (re in SEARCH_PATTERNS) {
+            re.matchEntire(t)?.let { m ->
+                val q = m.groupValues[1].trim().trim('"', '\'')
+                if (q.isNotBlank()) return VaultQuery.SearchVault(q)
+            }
+        }
+        for (re in READ_PATTERNS) {
+            re.matchEntire(t)?.let { m ->
+                val title = m.groupValues[1].trim().trim('"', '\'')
+                if (title.isNotBlank()) return VaultQuery.ReadNote(title)
+            }
+        }
+        return null
+    }
+
+    fun matches(text: String): Boolean = parse(text) != null
 
     /** Spoken summary built only from the vault scan: counts, folder names, a few titles. */
     fun summarize(folders: List<String>, noteTitles: List<String>): String {

@@ -566,44 +566,29 @@ class AndroidActuator(
      * the alarm prefilled - acceptable per PRD, and the catch reports an
      * honest failure if the OEM blocks the background activity start.
      */
+    /** Built-in Raijin alarm — works inside Raijin with no external Clock dependency. */
     private fun executeSetAlarm(action: DispatchResult): ActionResult {
         val args = action.args as? ActionArgs.Alarm
             ?: return ActionResult.FAILED("Missing alarm arguments")
-        return try {
-            val intent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
-                putExtra(AlarmClock.EXTRA_HOUR, args.hour)
-                putExtra(AlarmClock.EXTRA_MINUTES, args.minute)
-                putExtra(AlarmClock.EXTRA_MESSAGE, args.label ?: "Raijin alarm")
-                putExtra(AlarmClock.EXTRA_SKIP_UI, args.skipUi)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            context.startActivity(intent)
-            Log.i(TAG, "Alarm handed to Clock app for %02d:%02d".format(args.hour, args.minute))
-            ActionResult.EXECUTED()
-        } catch (e: Exception) {
-            Log.e(TAG, "Clock app refused the alarm intent: ${e.message}", e)
-            ActionResult.FAILED("Could not open the Clock app to set the alarm")
-        }
+        val label = args.label?.takeIf { it.isNotBlank() } ?: "Raijin Alarm"
+        com.raijin.app.time.BuiltInTimeEngine.addAlarm(context, args.hour, args.minute, label)
+        val ampm = if (args.hour < 12) "AM" else "PM"
+        val h12 = if (args.hour % 12 == 0) 12 else args.hour % 12
+        val msg = "Raijin alarm set for %d:%02d %s.".format(h12, args.minute, ampm)
+        Log.i(TAG, msg)
+        return ActionResult.EXECUTED(msg)
     }
 
-    /** TM-3: countdown timer via the system Clock app. */
+    /** Built-in Raijin countdown timer — works inside Raijin with live ticks. */
     private fun executeSetTimer(action: DispatchResult): ActionResult {
         val args = action.args as? ActionArgs.Timer
             ?: return ActionResult.FAILED("Missing timer arguments")
-        return try {
-            val intent = Intent(AlarmClock.ACTION_SET_TIMER).apply {
-                putExtra(AlarmClock.EXTRA_LENGTH, args.lengthSeconds)
-                putExtra(AlarmClock.EXTRA_MESSAGE, args.label ?: "Raijin timer")
-                putExtra(AlarmClock.EXTRA_SKIP_UI, true)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            context.startActivity(intent)
-            Log.i(TAG, "Timer handed to Clock app for ${args.lengthSeconds}s")
-            ActionResult.EXECUTED()
-        } catch (e: Exception) {
-            Log.e(TAG, "Clock app refused the timer intent: ${e.message}", e)
-            ActionResult.FAILED("Could not open the Clock app to set the timer")
-        }
+        val label = args.label?.takeIf { it.isNotBlank() } ?: "Countdown"
+        com.raijin.app.time.BuiltInTimeEngine.startTimer(context, args.lengthSeconds, label)
+        val formatted = com.raijin.app.time.BuiltInTimeEngine.formatMillis(args.lengthSeconds * 1000L)
+        val msg = "Raijin timer started for $formatted."
+        Log.i(TAG, msg)
+        return ActionResult.EXECUTED(msg)
     }
 
     /**
@@ -712,23 +697,15 @@ class AndroidActuator(
         return ActionResult.EXECUTED()
     }
 
-    /** TM-7: best-effort dismiss of a matching upcoming alarm (Clock app may ignore it). */
+    /** Dismisses matching built-in Raijin alarms cleanly inside the app. */
     private fun executeDismissAlarm(action: DispatchResult): ActionResult {
         val args = action.args as? ActionArgs.Alarm
             ?: return ActionResult.FAILED("Missing alarm arguments")
-        return try {
-            val intent = Intent(AlarmClock.ACTION_DISMISS_ALARM).apply {
-                putExtra(AlarmClock.EXTRA_ALARM_SEARCH_MODE, AlarmClock.ALARM_SEARCH_MODE_TIME)
-                putExtra(AlarmClock.EXTRA_HOUR, args.hour)
-                putExtra(AlarmClock.EXTRA_MINUTES, args.minute)
-                putExtra(AlarmClock.EXTRA_SKIP_UI, true)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            context.startActivity(intent)
-            ActionResult.EXECUTED()
-        } catch (e: Exception) {
-            Log.e(TAG, "Clock app refused the dismiss intent: ${e.message}", e)
-            ActionResult.FAILED("Could not ask the Clock app to dismiss the alarm")
+        val count = com.raijin.app.time.BuiltInTimeEngine.dismissAlarmsAt(context, args.hour, args.minute)
+        return if (count > 0) {
+            ActionResult.EXECUTED("Dismissed $count Raijin alarm(s).")
+        } else {
+            ActionResult.FAILED("No active Raijin alarm found for that time.")
         }
     }
 
@@ -972,37 +949,68 @@ class AndroidActuator(
         return ActionResult.EXECUTED("Cleaned $formatted of app cache. Your personal files were not touched.")
     }
 
-    /** Read-only file search across MediaStore; never modifies or deletes files. */
+    /** Read-only file search supporting random picks, recent lists, categories, and keyword queries. */
     private fun executeFindFile(action: DispatchResult): ActionResult {
-        val query = action.targets.filterIsInstance<ActionTarget.File>().firstOrNull()?.displayName?.trim()
-        if (query.isNullOrBlank()) {
-            return ActionResult.FAILED("Tell me which filename to search for.")
+        val raw = action.targets.filterIsInstance<ActionTarget.File>().firstOrNull()?.displayName?.trim()
+        if (raw.isNullOrBlank()) {
+            return ActionResult.FAILED("Tell me what kind of file or name you want.")
         }
         return try {
-            val uri = MediaStore.Files.getContentUri("external")
+            val isRandom = raw.startsWith("random:")
+            val isRecent = raw.startsWith("recent:")
+            val isType = raw.startsWith("type:")
+            val token = raw.substringAfter(':').lowercase()
+
+            val (uri, selection, selArgs) = when {
+                isRandom || isRecent || isType -> when {
+                    token.startsWith("photo") || token.startsWith("image") || token.startsWith("picture") ->
+                        Triple(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, null, null)
+                    token.startsWith("screenshot") ->
+                        Triple(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?", arrayOf("%Screenshot%"))
+                    token.startsWith("video") ->
+                        Triple(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, null, null)
+                    token.startsWith("audio") || token.startsWith("song") ->
+                        Triple(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, null, null)
+                    token.startsWith("pdf") ->
+                        Triple(MediaStore.Files.getContentUri("external"), "${MediaStore.MediaColumns.DISPLAY_NAME} LIKE ?", arrayOf("%.pdf"))
+                    token.startsWith("doc") ->
+                        Triple(MediaStore.Files.getContentUri("external"), "${MediaStore.MediaColumns.DISPLAY_NAME} LIKE ? OR ${MediaStore.MediaColumns.DISPLAY_NAME} LIKE ? OR ${MediaStore.MediaColumns.DISPLAY_NAME} LIKE ?", arrayOf("%.pdf", "%.docx", "%.txt"))
+                    token.startsWith("download") ->
+                        Triple(MediaStore.Files.getContentUri("external"), "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?", arrayOf("%Download%"))
+                    else ->
+                        Triple(MediaStore.Files.getContentUri("external"), "${MediaStore.MediaColumns.SIZE} > 0", null)
+                }
+                else -> Triple(
+                    MediaStore.Files.getContentUri("external"),
+                    "${MediaStore.MediaColumns.DISPLAY_NAME} LIKE ?",
+                    arrayOf("%$raw%"),
+                )
+            }
+
             val projection = arrayOf(MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.RELATIVE_PATH)
-            val selection = "${MediaStore.MediaColumns.DISPLAY_NAME} LIKE ?"
-            val args = arrayOf("%$query%")
+            val poolLimit = if (isRandom) 80 else 6
             val matches = mutableListOf<String>()
             context.contentResolver.query(
-                uri,
-                projection,
-                selection,
-                args,
-                "${MediaStore.MediaColumns.DATE_MODIFIED} DESC",
+                uri, projection, selection, selArgs, "${MediaStore.MediaColumns.DATE_MODIFIED} DESC",
             )?.use { cursor ->
                 val nameCol = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
                 val pathCol = cursor.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
-                while (cursor.moveToNext() && matches.size < 5) {
+                while (cursor.moveToNext() && matches.size < poolLimit) {
                     val name = if (nameCol >= 0) cursor.getString(nameCol) else continue
-                    val rel = if (pathCol >= 0) cursor.getString(pathCol).orEmpty() else ""
-                    matches += if (rel.isNotBlank()) "$name ($rel)" else name
+                    if (name.isNullOrBlank()) continue
+                    val rel = if (pathCol >= 0) cursor.getString(pathCol).orEmpty().trimEnd('/') else ""
+                    matches += if (rel.isNotBlank()) "$name in $rel" else name
                 }
             }
+
             if (matches.isEmpty()) {
-                ActionResult.FAILED("No files matching '$query' found.")
+                ActionResult.FAILED("No matching files found in storage.")
+            } else if (isRandom) {
+                val picked = matches.random()
+                ActionResult.EXECUTED("Random pick: $picked.")
             } else {
-                ActionResult.EXECUTED("Found ${matches.size} file(s): ${matches.joinToString(", ")}")
+                val top = matches.take(5)
+                ActionResult.EXECUTED("Found ${top.size} file(s): ${top.joinToString(", ")}.")
             }
         } catch (e: Exception) {
             Log.w(TAG, "File search failed: ${e.message}")

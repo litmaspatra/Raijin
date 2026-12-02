@@ -86,9 +86,11 @@ Java_com_raijin_app_audio_WhisperNative_nativeTranscribe(
         p.print_special = false;
         p.translate = false;
         p.no_context = true;
-        p.single_segment = true;
+        p.single_segment = false;
+        p.no_timestamps = true;
+        p.suppress_blank = true;
         p.n_threads = threads > 0 ? threads : 1;
-        p.language = langStr.c_str();
+        p.language = (langStr.empty() || langStr == "auto") ? "auto" : langStr.c_str();
 
         int rc = whisper_full(ctx, p, data, n);
         if (rc == 0) {

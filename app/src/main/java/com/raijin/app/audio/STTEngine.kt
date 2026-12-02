@@ -88,13 +88,15 @@ class STTEngine(
         val lang = when (com.raijin.app.prefs.UserPreferencesStore(context).explicitLanguage) {
             com.raijin.app.prefs.UserPreferencesStore.Language.HINDI -> "hi"
             com.raijin.app.prefs.UserPreferencesStore.Language.ENGLISH -> "en"
-            null -> if (Locale.getDefault().language == "hi") "hi" else "en"
+            null -> "auto"
         }
         whisper.startListening(
             language = lang,
             onResult = { text -> if (onAlternatives != null) onAlternatives(listOf(text)) else onResult(text) },
             onError = { code ->
-                val engineFailure = code == SttFailure.MIC_UNAVAILABLE || code == SttFailure.TRANSCRIBE_FAILED
+                val engineFailure = code == SttFailure.MIC_UNAVAILABLE ||
+                    code == SttFailure.TRANSCRIBE_FAILED ||
+                    code == SttFailure.EMPTY_TRANSCRIPT
                 if (engineFailure) {
                     // On-device speech broke (not just silence): say why in the log and settings,
                     // then hand the same listen to the system recognizer instead of stopping.

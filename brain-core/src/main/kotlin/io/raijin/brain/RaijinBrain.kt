@@ -189,6 +189,28 @@ class RaijinBrain(
             // No recent app open: not an app correction; fall through.
         }
 
+        // Bug 1 fix: pending contact disambiguation consumes matching follow-up replies
+        // (ordinal, phone digits, partial/full name, or cancel) without wiping state.
+        val clarificationRequest = synchronized(actionLock) {
+            pending.values.firstOrNull { it.stage == PendingStage.CLARIFICATION }
+        }
+        if (clarificationRequest != null) {
+            val trimmedReply = rawText.trim()
+            val isCancel = trimmedReply.lowercase() in NUMBER_REGION_CANCEL_WORDS
+            val matchedCandidate = matchClarificationCandidate(clarificationRequest.candidates, trimmedReply)
+            if (isCancel || matchedCandidate != null) {
+                resolveClarification(clarificationRequest.traceId, trimmedReply)
+                return DispatchResult(
+                    traceId = traceId,
+                    actionType = clarificationRequest.actionType,
+                    args = clarificationRequest.args,
+                    confidence = matchedCandidate?.confidence ?: 0.0f,
+                    risk = clarificationRequest.risk,
+                    vocalResponse = null,
+                )
+            }
+        }
+
         // AP-3: an outstanding number-region clarification consumes the next
         // utterance as its answer (voice-first: the prompt asks, the user
         // replies with a country or the full international number).
@@ -736,34 +758,112 @@ class RaijinBrain(
         }
         if (request.stage != PendingStage.CLARIFICATION) return
 
-        val matches = try {
-            memory.resolveEntity(answer.trim(), limit = 5)
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            pending.remove(traceId, request)
-            emit(IslandVisualState.Failed("Couldn't look up that contact. Please try again.", true))
+        val trimmed = answer.trim()
+        if (trimmed.lowercase() in NUMBER_REGION_CANCEL_WORDS) {
+            if (pending.remove(traceId, request)) emit(IslandVisualState.Done("Cancelled."))
             return
         }
-        if (matches.size != 1) {
-            pending.remove(traceId)
+
+        val directMatch = matchClarificationCandidate(request.candidates, trimmed)
+        val chosen = directMatch ?: run {
+            val matches = try {
+                memory.resolveEntity(trimmed, limit = 5)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                pending.remove(traceId, request)
+                emit(IslandVisualState.Failed("Couldn't look up that contact. Please try again.", true))
+                return
+            }
+            when {
+                matches.size == 1 -> matches.single()
+                matches.size > 1 -> {
+                    val existingIds = request.candidates.map { it.entityId }.toSet()
+                    val narrowed = matches.filter { it.entityId in existingIds }
+                    if (narrowed.size == 1) narrowed.single() else null
+                }
+                else -> null
+            }
+        }
+
+        if (chosen == null) {
+            val optionsList = request.candidates.take(4).mapIndexed { i, c -> "${i + 1}: ${c.canonicalName}" }
             emit(
-                IslandVisualState.Failed(
-                    errorReason = "I still can't resolve that to one contact.",
-                    recoverable = true,
+                IslandVisualState.NeedsInput(
+                    prompt = "Say a name, number, or 1 to ${request.candidates.take(4).size} (${optionsList.joinToString(", ")}).",
+                    traceId = traceId,
+                    kind = InputKind.CLARIFICATION,
+                    options = request.candidates.take(4).map {
+                        InputOption(id = it.entityId, label = it.canonicalName)
+                    },
+                    risk = request.risk,
                 ),
             )
             return
         }
 
-        val result = request.resultFor(matches.single())
+        val result = request.resultFor(chosen)
         val updated = request.copy(
             stage = PendingStage.CONFIRMATION,
             result = result,
-            learnNames = (request.learnNames + answer.trim()).distinct(),
+            learnNames = (request.learnNames + trimmed).distinct(),
         )
         pending[traceId] = updated
         if (!maybeAskNumberRegion(updated, result)) emitConfirmation(result)
+    }
+
+    private fun matchClarificationCandidate(
+        candidates: List<EntityCandidate>,
+        rawAnswer: String,
+    ): EntityCandidate? {
+        if (candidates.isEmpty()) return null
+        val ans = rawAnswer.trim().lowercase().trimEnd('.', '!', '?')
+        if (ans.isEmpty()) return null
+
+        val ordinalIdx = when (ans) {
+            "1", "one", "first", "1st", "first one", "the first", "the first one", "number one", "number 1",
+            "pehla", "pehle", "pehla wala", "ek" -> 0
+            "2", "two", "second", "2nd", "second one", "the second", "the second one", "number two", "number 2",
+            "doosra", "dusra", "dusra wala", "doosra wala", "do" -> 1
+            "3", "third", "three", "3rd", "third one", "the third", "the third one", "number three", "number 3",
+            "teesra", "tisra", "tisra wala", "teen" -> 2
+            "4", "fourth", "four", "4th", "fourth one", "the fourth", "the fourth one", "number four", "number 4",
+            "chautha", "char" -> 3
+            "last", "the last", "last one", "the last one", "aakhri", "akhri" -> candidates.lastIndex
+            else -> null
+        }
+        if (ordinalIdx != null && ordinalIdx in candidates.indices) {
+            return candidates[ordinalIdx]
+        }
+
+        val ansDigits = ans.filter { it.isDigit() }
+        if (ansDigits.length >= 3) {
+            val digitMatches = candidates.filter { c ->
+                val cDigits = c.entityId.filter { it.isDigit() }
+                cDigits.endsWith(ansDigits) || cDigits.contains(ansDigits)
+            }
+            if (digitMatches.size == 1) return digitMatches.single()
+        }
+
+        candidates.singleOrNull { it.canonicalName.equals(ans, ignoreCase = true) }?.let { return it }
+
+        val stopWords = setOf("the", "one", "call", "number", "contact", "wala", "wali", "ji")
+        val tokens = ans.split(Regex("\s+")).filter { it.isNotBlank() && it !in stopWords }
+        if (tokens.isNotEmpty()) {
+            val allTokenMatches = candidates.filter { c ->
+                val lowerName = c.canonicalName.lowercase()
+                tokens.all { tok -> lowerName.contains(tok) }
+            }
+            if (allTokenMatches.size == 1) return allTokenMatches.single()
+
+            val anyTokenMatches = candidates.filter { c ->
+                val lowerName = c.canonicalName.lowercase()
+                tokens.any { tok -> tok.length >= 2 && lowerName.contains(tok) }
+            }
+            if (anyTokenMatches.size == 1) return anyTokenMatches.single()
+        }
+
+        return null
     }
 
     override suspend fun cancelCurrentAction(traceId: String) {
@@ -1265,7 +1365,7 @@ class RaijinBrain(
     }
 
     private val NUMBER_REGION_CANCEL_WORDS = setOf(
-        "cancel", "never mind", "nevermind", "forget it", "stop", "no", "nah",
+        "cancel", "never mind", "nevermind", "forget it", "stop", "no", "nah", "chhodo", "rehne do",
     )
 
     private fun normalizeSpokenForm(text: String): String =
@@ -1439,11 +1539,39 @@ private object ReflexParser {
         option = RegexOption.IGNORE_CASE,
     )
     private val findFileEn = Regex(
-        pattern = """^(?:find|search|locate)\s+(?:my\s+|the\s+)?files?\s+(?:named\s+|called\s+)?(.+)$""",
+        pattern = """^(?:find|search|locate|get|show)\s+(?:me\s+)?(?:my\s+|the\s+)?files?\s+(?:named\s+|called\s+|matching\s+)?(.+)$""",
+        option = RegexOption.IGNORE_CASE,
+    )
+    private val searchStorageEn = Regex(
+        pattern = """^(?:search|find)\s+(?:in\s+)?(?:my\s+)?(?:storage|downloads|documents)\s+(?:for\s+)?(.+)$""",
         option = RegexOption.IGNORE_CASE,
     )
     private val findFileHi = Regex(
         pattern = """^(.+?)\s+file\s+(?:dhundo|dhundho|nikalo|search\s+karo)$""",
+        option = RegexOption.IGNORE_CASE,
+    )
+    private val randomFileRe = Regex(
+        pattern = """^(?:pick|give\s+me|get\s+me|find|show|open|choose)?\s*(?:a\s+|any\s+)?random\s+(file|photo|image|picture|video|audio|song|pdf|document|doc)(?:\s+from\s+(?:my\s+)?(?:storage|phone|downloads|gallery))?$""",
+        option = RegexOption.IGNORE_CASE,
+    )
+    private val recentFilesRe = Regex(
+        pattern = """^(?:show|list|find|get|what\s+are)\s+(?:me\s+)?(?:my\s+|the\s+)?(?:recent|latest|last|newest)\s+(files?|downloads?|pdfs?|photos?|images?|videos?|documents?|screenshots?)$""",
+        option = RegexOption.IGNORE_CASE,
+    )
+    private val categoryFilesRe = Regex(
+        pattern = """^(?:find|show|list)\s+(?:me\s+)?(?:my\s+|all\s+)?(pdfs?|documents?|screenshots?|downloads?)$""",
+        option = RegexOption.IGNORE_CASE,
+    )
+    private val leadingPoliteRe = Regex(
+        pattern = """^(?:(?:hey|ok|okay|hi)\s+raijin[,!\s]+|raijin[,!\s]+|(?:please|kindly)\s+|(?:can|could|would)\s+you\s+(?:please\s+)?|just\s+)+""",
+        option = RegexOption.IGNORE_CASE,
+    )
+    private val timeQueryRe = Regex(
+        pattern = """^(?:what(?:'s|\s+is)?\s+(?:the\s+)?(?:current\s+)?time(?:\s+now|\s+right\s+now)?|tell\s+me\s+the\s+time|time\s+kya\s+(?:hua|ho\s+raha)\s+hai|kitne\s+baje\s+hain?)\??$""",
+        option = RegexOption.IGNORE_CASE,
+    )
+    private val dateQueryRe = Regex(
+        pattern = """^(?:what(?:'s|\s+is)?\s+(?:today'?s?\s+)?(?:the\s+)?(?:date|day)(?:\s+today)?|aaj\s+(?:kya\s+)?(?:date|tarikh|din)\s+hai)\??$""",
         option = RegexOption.IGNORE_CASE,
     )
     private val open = Regex(
@@ -1563,7 +1691,18 @@ private object ReflexParser {
     )
 
     fun parse(raw: String, now: ZonedDateTime = ZonedDateTime.now()): ParsedIntent {
-        val text = raw.trim()
+        val rawTrimmed = raw.trim()
+        val stripped = leadingPoliteRe.replace(rawTrimmed, "").trim()
+        val text = if (stripped.isNotBlank()) stripped else rawTrimmed
+
+        if (timeQueryRe.matches(text)) {
+            val fmt = java.time.format.DateTimeFormatter.ofPattern("h:mm a")
+            return ParsedIntent.Chat("It is ${now.format(fmt)}.")
+        }
+        if (dateQueryRe.matches(text)) {
+            val fmt = java.time.format.DateTimeFormatter.ofPattern("EEEE, d MMMM yyyy")
+            return ParsedIntent.Chat("Today is ${now.format(fmt)}.")
+        }
 
         message.matchEntire(text)?.let { match ->
             val name = match.groupValues[1].trim()
@@ -1625,8 +1764,10 @@ private object ReflexParser {
         }
 
 
-        if (text.startsWith("call ", ignoreCase = true)) {
-            var rest = text.substring(5).trim()
+        val callPrefix = listOf("call ", "dial ", "ring ", "phone ").firstOrNull { text.startsWith(it, ignoreCase = true) }
+        if (callPrefix != null) {
+            var rest = text.substring(callPrefix.length).trim().trimEnd('.', '!', '?')
+            if (rest.endsWith(" please", ignoreCase = true)) rest = rest.dropLast(7).trim()
             val speaker = rest.endsWith(" on speaker", ignoreCase = true)
             if (speaker) {
                 rest = rest.dropLast(" on speaker".length).trim()
@@ -1637,6 +1778,19 @@ private object ReflexParser {
             val name = match.groupValues[1].trim()
             val speaker = match.groupValues[2].isNotBlank() || match.groupValues[3].isNotBlank()
             if (name.isNotBlank()) return ParsedIntent.Call(name, speaker)
+        }
+        randomFileRe.matchEntire(text.trimEnd('.', '!', '?'))?.let { match ->
+            return ParsedIntent.FindFile("random:${match.groupValues[1].lowercase()}")
+        }
+        recentFilesRe.matchEntire(text.trimEnd('.', '!', '?'))?.let { match ->
+            return ParsedIntent.FindFile("recent:${match.groupValues[1].lowercase()}")
+        }
+        categoryFilesRe.matchEntire(text.trimEnd('.', '!', '?'))?.let { match ->
+            return ParsedIntent.FindFile("type:${match.groupValues[1].lowercase()}")
+        }
+        searchStorageEn.matchEntire(text)?.let { match ->
+            val q = match.groupValues[1].trim().trimEnd('.', '?', '!')
+            if (q.isNotBlank()) return ParsedIntent.FindFile(q)
         }
         findFileEn.matchEntire(text)?.let { match ->
             val q = match.groupValues[1].trim().trimEnd('.', '?', '!')
@@ -1699,6 +1853,8 @@ private object ReflexParser {
         // rule so "play something" never becomes a query for "something".
         if (text.equals("play something", ignoreCase = true) || text.equals("play anything", ignoreCase = true) ||
             text.equals("play something for me", ignoreCase = true) || text.equals("surprise me", ignoreCase = true) ||
+            text.equals("play a song", ignoreCase = true) || text.equals("play some music", ignoreCase = true) ||
+            text.equals("play random song", ignoreCase = true) || text.equals("play random music", ignoreCase = true) ||
             text.equals("kuch chalao", ignoreCase = true) || text.equals("kuch bhi chalao", ignoreCase = true) ||
             text.equals("kuch sunao", ignoreCase = true) || text.equals("kuch bhi sunao", ignoreCase = true)
         ) {
