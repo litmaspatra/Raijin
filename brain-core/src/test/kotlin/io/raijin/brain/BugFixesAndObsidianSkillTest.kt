@@ -4,6 +4,7 @@ import io.raijin.contract.ActionResult
 import io.raijin.contract.ActionTarget
 import io.raijin.contract.ActionType
 import io.raijin.contract.ActuatorPort
+import io.raijin.contract.CapabilitySnapshot
 import io.raijin.contract.DispatchResult
 import io.raijin.contract.EntityCandidate
 import io.raijin.contract.InputKind
@@ -50,6 +51,7 @@ class BugFixesAndObsidianSkillTest {
     fun contactDisambiguationResolvesOrdinalAndPreservesPendingState() = runTest {
         val actuator = RecordingActuator()
         val brain = RaijinBrain(MultiContactMemory(), actuator, callCountdownMillis = 10L)
+        brain.submitCapabilitySnapshot(CapabilitySnapshot(contactsAvailable = true, phoneCallAvailable = true))
 
         brain.processUtterance("call Rahul", "t-call-1")
         val ask = brain.islandState.value as IslandVisualState.NeedsInput
