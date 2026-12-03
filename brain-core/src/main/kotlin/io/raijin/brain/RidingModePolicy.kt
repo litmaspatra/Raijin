@@ -57,16 +57,20 @@ object RidingModePolicy {
         val normDigits = phoneNumber?.filter { it.isDigit() }.orEmpty()
         val last10 = if (normDigits.length >= 10) normDigits.takeLast(10) else normDigits
 
-        for (c in selected) {
-            val cDigits = c.phone.filter { it.isDigit() }
-            val cLast10 = if (cDigits.length >= 10) cDigits.takeLast(10) else cDigits
-            if (last10.length >= 7 && cLast10.length >= 7 && last10 == cLast10) return c
-            val cName = c.name.trim().lowercase()
-            if (cName.isNotEmpty() && normName.isNotEmpty()) {
-                if (normName == cName) return c
+        // A phone number is a stable identifier: a unique number match wins.
+        if (last10.length >= 7) {
+            val byPhone = selected.filter { c ->
+                val d = c.phone.filter { it.isDigit() }
+                val l = if (d.length >= 10) d.takeLast(10) else d
+                l.length >= 7 && l == last10
             }
+            if (byPhone.size == 1) return byPhone.first()
+            if (byPhone.size > 1) return null
         }
-        return null
+        // A display name is not unique: if more than one selected entry shares it, do not guess.
+        if (normName.isEmpty()) return null
+        val byName = selected.filter { it.name.trim().lowercase() == normName }
+        return if (byName.size == 1) byName.first() else null
     }
 
     /** True when the cooldown window has elapsed for this contact key. */

@@ -51,4 +51,30 @@ class RidingModePolicyTest {
             RidingModePolicy.composeMessage(base, true, home, "https://maps.google.com/?q=10.00000,20.00000"),
         )
     }
+
+    @Test
+    fun duplicateDisplayNamesAreNeverGuessed() {
+        val twins = listOf(
+            RidingModePolicy.SelectedContact("Rahul", "9988776655"),
+            RidingModePolicy.SelectedContact("Rahul", "9123456780"),
+        )
+        // Name only (WhatsApp notification): ambiguous, no match.
+        assertNull(RidingModePolicy.matchesSelectedContact(twins, "Rahul", null))
+        // A unique phone number is still a stable identifier.
+        assertNotNull(RidingModePolicy.matchesSelectedContact(twins, null, "+91 99887 76655"))
+        // No identifier at all: no match.
+        assertNull(RidingModePolicy.matchesSelectedContact(twins, null, null))
+        assertNull(RidingModePolicy.matchesSelectedContact(twins, "", ""))
+    }
+
+    @Test
+    fun locationSharingDefaultsOff() {
+        // Guard against a default flip: documented defaults live in RidingModeState.
+        val src = java.io.File("../app/src/main/java/com/raijin/app/riding/RidingModeStore.kt")
+        if (src.exists()) {
+            val text = src.readText()
+            assertTrue(text.contains("val shareLocationEnabled: Boolean = false"))
+            assertTrue(text.contains("val locationConsentGranted: Boolean = false"))
+        }
+    }
 }
