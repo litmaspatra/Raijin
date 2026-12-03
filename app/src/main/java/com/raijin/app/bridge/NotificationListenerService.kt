@@ -154,6 +154,23 @@ class NotificationListenerService : NotificationListenerService() {
         }
     }
 
+    /** How many phone contacts have exactly this display name; -1 when contacts cannot be read. */
+    private fun deviceContactsNamed(name: String): Int {
+        if (androidx.core.content.ContextCompat.checkSelfPermission(
+                applicationContext, android.Manifest.permission.READ_CONTACTS,
+            ) != android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) return -1
+        return runCatching {
+            applicationContext.contentResolver.query(
+                android.provider.ContactsContract.Contacts.CONTENT_URI,
+                arrayOf(android.provider.ContactsContract.Contacts._ID),
+                android.provider.ContactsContract.Contacts.DISPLAY_NAME + " = ? COLLATE NOCASE",
+                arrayOf(name.trim()),
+                null,
+            )?.use { it.count } ?: -1
+        }.getOrDefault(-1)
+    }
+
     private fun tryRidingModeWhatsAppReply(sbn: StatusBarNotification, senderTitle: String) {
         if (sbn.notification.flags and android.app.Notification.FLAG_GROUP_SUMMARY != 0) return
         // Never auto-reply in group chats: group notifications carry a conversation title or the group flag.
@@ -167,6 +184,9 @@ class NotificationListenerService : NotificationListenerService() {
             senderName = senderTitle,
             phoneNumber = senderTitle,
         ) ?: return
+        // Notifications carry only a display name. If the title is not a phone number, the name must
+        // be unique in the phone's contacts, otherwise we cannot tell which person it is: skip.
+        if (senderTitle.count { it.isDigit() } < 7 && deviceContactsNamed(senderTitle) != 1) return
         val contactKey = matched.name.ifBlank { matched.phone }.lowercase()
         if (!com.raijin.app.riding.RidingModeStore.canAutoReplyWhatsApp(contactKey)) return
 
