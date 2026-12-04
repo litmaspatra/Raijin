@@ -201,6 +201,25 @@
             </intent-filter>
         </receiver>
 
+        <!-- One-shot delayed commands ("play a song in 10 minutes") -->
+        <receiver
+            android:name=".schedule.DelayedCommandReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.raijin.app.schedule.ACTION_FIRE_DELAYED" />
+                <action android:name="com.raijin.app.schedule.ACTION_CONFIRM_DELAYED" />
+            </intent-filter>
+        </receiver>
+        <receiver
+            android:name=".schedule.DelayedCommandRearmReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+
         <!-- Hermes-style Scheduled Tasks (Cron) -->
         <receiver
             android:name=".cron.ScheduledTaskReceiver"

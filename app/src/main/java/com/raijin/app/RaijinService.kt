@@ -87,6 +87,8 @@ class RaijinService : Service() {
 
         @Volatile
         var instance: RaijinService? = null
+
+        fun isActive(): Boolean = instance != null
             private set
 
         @Volatile
@@ -821,6 +823,33 @@ class RaijinService : Service() {
             // 0a. A skill question is pending: this utterance IS the answer.
             if (skillAskBridge.isAwaiting && skillAskBridge.tryAnswer(trimmed)) {
                 _islandState.value = IslandState.Thinking("Resuming skill…")
+                return@launch
+            }
+
+            // 0a'. Delayed command: "<command> in 10 minutes" / "after 20 minutes <command>".
+            // The delay is a timer, never part of the command text (song name etc.).
+            run {
+                val lowerCancel = trimmed.lowercase().trimEnd('.', '!', '?')
+                if (lowerCancel in setOf("cancel scheduled commands", "cancel delayed commands", "cancel pending commands", "cancel what i scheduled")) {
+                    val n = com.raijin.app.schedule.DelayedCommandStore.cancelAll(this@RaijinService)
+                    val msg = if (n == 0) "Nothing was scheduled." else "Cancelled $n scheduled command${if (n == 1) "" else "s"}."
+                    _islandState.value = IslandState.Done(msg)
+                    tts.speak(msg)
+                    delay(3000L)
+                    if (_islandState.value is IslandState.Done) _islandState.value = IslandState.Idle
+                    return@launch
+                }
+            }
+            io.raijin.brain.DelayedCommandParser.parse(effective)?.let { d ->
+                recordInteraction("delayed_command")
+                val entry = com.raijin.app.schedule.DelayedCommandStore.add(this@RaijinService, d.command, d.delayMs)
+                val whenText = io.raijin.brain.DelayedCommandParser.describe(d.delayMs)
+                val msg = if (entry.risky) "Okay. In $whenText I'll ask you before I ${d.command}."
+                else "Okay. I'll ${d.command} in $whenText."
+                _islandState.value = IslandState.Done(msg)
+                tts.speak(msg)
+                delay(4000L)
+                if (_islandState.value is IslandState.Done) _islandState.value = IslandState.Idle
                 return@launch
             }
 
