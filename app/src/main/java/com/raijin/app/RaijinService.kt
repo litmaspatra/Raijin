@@ -87,9 +87,9 @@ class RaijinService : Service() {
 
         @Volatile
         var instance: RaijinService? = null
+            private set
 
         fun isActive(): Boolean = instance != null
-            private set
 
         @Volatile
         var brainInstance: RaijinBrain? = null
