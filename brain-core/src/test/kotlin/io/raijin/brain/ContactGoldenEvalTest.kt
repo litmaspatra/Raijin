@@ -15,7 +15,7 @@ class ContactGoldenEvalTest {
     private data class Golden(val spoken: String, val expectedId: String)
 
     private val candidates: List<Pair<String, String>> = listOf(
-        "c001" to "Kartik Nama",
+        "c001" to "Test User",
         "c002" to "Rahul Sharma",
         "c003" to "Priya Singh",
         "c004" to "Amit Verma",
@@ -143,8 +143,8 @@ class ContactGoldenEvalTest {
     )
 
     private val golden: List<Golden> = listOf(
-        Golden("karthik nama", "c001"),
-        Golden("kartika nama", "c001"),
+        Golden("test user", "c001"),
+        Golden("testt user", "c001"),
         Golden("rahul sarma", "c002"),
         Golden("raahul sharma", "c002"),
         Golden("priya sing", "c003"),

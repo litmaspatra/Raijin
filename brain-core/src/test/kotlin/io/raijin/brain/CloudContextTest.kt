@@ -7,12 +7,12 @@ import kotlin.test.assertTrue
 class CloudContextTest {
     @Test fun includesFactsAddressToolsAndSkills() {
         val c = CloudContext.build(
-            facts = listOf("my name is Kartik Nama", "my bike is blue"),
+            facts = listOf("my name is Test User", "my bike is blue"),
             addressTerm = "sir",
             skills = listOf(CloudContext.Entry("Morning brief", "Reads weather and reminders")),
         )
         assertTrue(c.contains("Address the owner as \"sir\""))
-        assertTrue(c.contains("my name is Kartik Nama"))
+        assertTrue(c.contains("my name is Test User"))
         assertTrue(c.contains("my bike is blue"))
         assertTrue(c.contains("- call: Call a contact by name."))
         assertTrue(c.contains("Morning brief: Reads weather and reminders"))

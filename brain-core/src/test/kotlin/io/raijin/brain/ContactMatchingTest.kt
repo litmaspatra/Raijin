@@ -104,7 +104,7 @@ class ContactPhoneticsTest {
 class ContactSimilarityTest {
 
     @Test fun `exact match scores one`() {
-        assertEquals(1.0, ContactPhonetics.similarity("Kartik Nama", "Kartik Nama"))
+        assertEquals(1.0, ContactPhonetics.similarity("Test User", "Test User"))
     }
 
     @Test fun `phonetic confusion still scores high`() {
@@ -133,7 +133,7 @@ class ContactSimilarityTest {
 class ContactScorerTest {
 
     private val contacts = listOf(
-        "1" to "Kartik Nama",
+        "1" to "Test User",
         "2" to "Rahul Sharma",
         "3" to "Priya Verma",
         "4" to "Rohit Gupta",
@@ -152,7 +152,7 @@ class ContactScorerTest {
     }
 
     @Test fun `phonetic variant of name wins`() {
-        val ranking = ContactScorer.rank(contacts, listOf("karthik"))
+        val ranking = ContactScorer.rank(contacts, listOf("tesst user"))
         assertEquals("1", ranking.first().contactId)
     }
 
@@ -205,10 +205,10 @@ class ContactScorerEntryTest {
 
     @Test fun `phonetic variant of alias also matches`() {
         val entries = listOf(
-            ContactScorer.Entry("c1", "Kartik Nama", listOf("Kartik work")),
+            ContactScorer.Entry("c1", "Test User", listOf("Test work")),
             ContactScorer.Entry("c2", "Kartik Aaryan"),
         )
-        val ranking = ContactScorer.rankEntries(entries, listOf("karthik work"))
+        val ranking = ContactScorer.rankEntries(entries, listOf("tesst work"))
         assertEquals("c1", ranking.first().contactId)
     }
 

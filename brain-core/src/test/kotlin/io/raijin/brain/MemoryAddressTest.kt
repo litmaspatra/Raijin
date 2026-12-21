@@ -10,7 +10,7 @@ class MemoryAddressTest {
         assertEquals("sir", AddressForm.parse("call me sir always"))
         assertEquals("sir", AddressForm.parse("always call me sir"))
         assertEquals("sir", AddressForm.parse("From now on call me sir."))
-        assertEquals("Kartik", AddressForm.parse("address me as Kartik"))
+        assertEquals("Ravi", AddressForm.parse("address me as Ravi"))
         assertEquals("sir", AddressForm.parse("stop calling me boss, call me sir"))
         assertEquals("sir", AddressForm.parse("call me sir", remembered = true))
         assertEquals("sir", AddressForm.parse("call me sir always", remembered = true))
@@ -29,13 +29,13 @@ class MemoryAddressTest {
         assertEquals("Sir, done.", AddressForm.rewrite("Boss, done.", "sir"))
         assertEquals("Done, boss.", AddressForm.rewrite("Done, boss.", null))
         assertEquals("Done, boss.", AddressForm.rewrite("Done, boss.", "boss"))
-        assertEquals("Mic on, Kartik. Bossy stays.", AddressForm.rewrite("Mic on, boss. Bossy stays.", "Kartik"))
+        assertEquals("Mic on, Ravi. Bossy stays.", AddressForm.rewrite("Mic on, boss. Bossy stays.", "Ravi"))
     }
 
     // --- remember / recall ---
     @Test fun extractsFactsToRemember() {
-        assertEquals("my name is Kartik", MemoryRecall.extractFact("remember that my name is Kartik"))
-        assertEquals("my name is Kartik", MemoryRecall.extractFact("Remember my name is Kartik"))
+        assertEquals("my name is Ravi", MemoryRecall.extractFact("remember that my name is Ravi"))
+        assertEquals("my name is Ravi", MemoryRecall.extractFact("Remember my name is Ravi"))
         assertEquals("call me sir always", MemoryRecall.extractFact("remember call me sir always"))
         assertEquals("my bike is blue", MemoryRecall.extractFact("don't forget that my bike is blue"))
         assertNull(MemoryRecall.extractFact("what is my name"))
@@ -52,18 +52,18 @@ class MemoryAddressTest {
     }
 
     @Test fun nameFlowFindsTheFactAndAnswersInSecondPerson() {
-        val facts = listOf("my bike is blue", "my name is Kartik Nama")
+        val facts = listOf("my bike is blue", "my name is Test User")
         val q = MemoryRecall.extractQuery("What is my name?")!!
         val hits = MemoryRecall.rank(facts, MemoryRecall.keywords(q))
-        assertEquals(listOf("my name is Kartik Nama"), hits)
-        assertEquals("Your name is Kartik Nama.", MemoryRecall.phrase(hits.first()))
+        assertEquals(listOf("my name is Test User"), hits)
+        assertEquals("Your name is Test User.", MemoryRecall.phrase(hits.first()))
     }
 
     @Test fun generalFactFlow() {
-        val facts = listOf("my bike is blue", "I live in Tonk")
+        val facts = listOf("my bike is blue", "I live in Pune")
         val hits = MemoryRecall.rank(facts, MemoryRecall.keywords("my bike"))
         assertEquals("Your bike is blue.", MemoryRecall.phrase(hits.first()))
-        assertEquals("You live in Tonk.", MemoryRecall.phrase("I live in Tonk"))
+        assertEquals("You live in Pune.", MemoryRecall.phrase("I live in Pune"))
     }
 
     @Test fun addressFactIsAlsoARecallableFact() {
