@@ -245,15 +245,15 @@ class BrainContractTest {
     @Test
     fun reminderCarriesOptionalConditionAndLocation() {
         val args = ActionArgs.Reminder(
-            title = "Leave for court",
+            title = "Leave for the day",
             triggerAtEpochMillis = 1_800_000_000_000,
             timeZoneId = "Asia/Kolkata",
             condition = "if rain is expected",
-            location = "Tonk court",
+            location = "City court",
         )
 
         assertEquals("if rain is expected", args.condition)
-        assertEquals("Tonk court", args.location)
+        assertEquals("City court", args.location)
     }
 
     @Test
